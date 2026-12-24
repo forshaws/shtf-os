@@ -11,7 +11,7 @@
   const CATS = [
     ['Files and documents', ['files', 'text', 'writer', 'archive', 'hex', 'images']],
     ['Organise', ['calendar', 'contacts', 'checklist']],
-    ['Communications', ['mail', 'messenger', 'aprs', 'terminal']],
+    ['Communications', ['mail', 'messenger', 'aprs', 'morse', 'terminal']],
     ['Media', ['camera', 'player']],
     ['Programming', ['basic', 'run', 'tools']],
     ['Field', ['locator', 'map', 'weather', 'clock']],
@@ -84,7 +84,8 @@
     const markHome = async v => {
       if (v.state !== 'open' || !v._setReady) return K.ui.toast('Unlock that vault first', 'warn');
       for (const x of K.vaults) if (x !== v && x.state === 'open' && x._setReady && x._homeMark) { x._homeMark = false; try { await putSettings(x, { ...(x._set || {}), home: false }); } catch (e) { /* ignore */ } }
-      v._homeMark = true; K.home = v; await putSettings(v, settingsObject(v));
+      v._homeMark = true; K.home = v; K.sigTrust = v;   // an explicit choice also makes it the vault whose contacts signatures trust
+      await putSettings(v, settingsObject(v));
       K.ui.toast('Desktop settings now live in “' + K.mount.label(v) + '” (remember to Save it)', 'ok'); rebuildPop();
     };
     K.on('settings', () => rebuildPop());

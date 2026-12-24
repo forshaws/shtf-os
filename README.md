@@ -4,7 +4,7 @@ Copyright 2026 Scot D Forshaw. Licensed under the Apache License 2.0 (see `LICEN
 
 A browser-hosted "OS" in ONE html file: boot verifier, desktop, encrypted append-only vault,
 and first-party apps (Files, Text/HTML editor, Writer, Mail, Hex, Terminal, Images, Player, BASIC,
-Locator, Map, Weather, APRS, Messenger, Camera, Archive, Calendar, Contacts, Checklist, Clock,
+Locator, Map, Weather, APRS, Morse, Messenger, Camera, Archive, Calendar, Contacts, Checklist, Clock,
 Authenticator, System, and Host on the USB image). No third-party code. About 660 KB.
 
 Latest: **v0.13.0** adds Wi-Fi, power off and SSH for the USB image, a Paint-style Images editor, BASIC serial hex mode and a 915 MHz option for the radio modem. See [v0.13.0 additions](#v0130-additions). **v0.12.1** updated the Messenger radio and **v0.12.0** added the encrypted Messenger with a LoRa radio modem.
@@ -24,15 +24,29 @@ Keep copies of BOTH files on separate offline media. The OS file never changes; 
     node build.mjs            # release  -> dist/shtf-os.html (+ .sha256)
     node build.mjs --net      # network build -> dist/shtf-os-net.html
     node build.mjs --test     # adds test hooks -> dist/shtf-os.test.html (never ship)
+    node build.mjs --pack     # packed release -> dist/shtf-os-packed.html (fingerprint as shtf-os.html, ~36% of its size)
 First run generates `keys/signing.pem` (Ed25519). KEEP IT PRIVATE and back it up; delete it from any
 copy of this folder you share. Your own key => your own publisher fingerprint.
 Edit `config.json` for the module list and time sources (these also feed the CSP).
+`--pack` combines with `--net` and `--test`. A packed file holds the CSS and every module as one gzip
+stream written as 7-bit text; the boot verifier unpacks it with the browser's own DecompressionStream
+and checks every part against the same signed hashes before anything runs. It needs Chrome 80,
+Firefox 113 or Safari 16.4 or later; use the unpacked build for older browsers.
 
 ## Tests (need Chrome + python playwright)
     python3 test/t2_core.py   # crypto, vault tamper cases, TOTP RFC vectors, MIME, docx, sanitiser
+    python3 test/t33_morse.py # Morse: tables, timing, decoder under noise and fading, light, hand key, fake microphone
+    python3 test/t34_chinese_telegraph.py # Chinese telegraph code: both books, conversion, sent and read back as Morse
     python3 test/t3_ui.py     # end-to-end UI incl. drag-drop, save/reopen
     python3 test/t4_tamper.py # modified bundles must refuse to boot
+    python3 test/t25_packed.py # packed build: boots, and damaged or modified packs refuse to boot
     python3 test/t24_radio.py # Messenger radio (simulated modems)
+    python3 test/t26_recover.py # damaged vault files: recovered copy keeps every record that authenticates
+    python3 test/t27_grids.py # UTM, MGRS, SK-42 and map sheets against PROJ and GeoTrans values
+    python3 test/t28_aprs_rx.py # APRS receive: Mic-E, KISS, demodulator under noise, Dire Wolf recording, fake microphone
+    python3 test/t29_parity.py # vault repair data: lost and changed sectors, Python tool, older builds
+    python3 test/t30_signatures.py # signed files: sign, check, tampering, Python cross-check (needs cryptography)
+    python3 test/t31_barometer.py # Weather barometer: sea-level reduction, 3-hour tendency, Zambretti outlook, log
     node test/modem/test_js.mjs && python3 test/modem/test_py.py   # modem protocol
 
 ## Vault format (SHTFVLT1)
@@ -40,6 +54,9 @@ header JSON (PBKDF2-SHA256 600k, salt, check) then append-only records, each AES
 AAD = seq|prev-hash; prev = SHA-256 of the previous record. Edits/deletes are new records (full history).
 Write the "head" fingerprint down occasionally: it is the only way to notice rollback to an older copy,
 or removal of the newest records.
+Saves made while unlocked end with a repair record: Reed-Solomon parity (GF(2^8), Cauchy matrix) and a CRC-32 of
+every 512-byte sector of the file before it, about 10 % extra. Lost or changed sectors are rebuilt on open. The record
+is shaped like an ordinary one (a deleted file to older builds); layout in `src/vault.js`.
 
 ## Known limits (MVP)
 - A compromised host (keylogger, malicious extension, firmware) defeats any browser app.
@@ -66,7 +83,7 @@ or removal of the newest records.
 
 ## v0.12.0 additions
 - **Messenger** app (Communications): end-to-end encrypted 160-character messages between SHTF OS users. Keys, contacts and messages live in the vault. Messages are sealed (X25519, HKDF-SHA256, AES-256-GCM) and can be handed over as a text code, a `.shtfmsg` file or a QR code, sent over a direct browser-to-browser link (WebRTC, set up by swapping an OFFER and an ANSWER code, optional STUN server in **Network**), or sent by radio. Receipts confirm delivery. Details: `docs/USER_GUIDE.md` 6.24 and `test/messenger/README.md`.
-- **Radio (LoRa)**: Messenger talks to a Heltec WiFi LoRa 32 V3 running the SHTF modem firmware over USB (Web Serial, Chrome or Edge). The board enforces licence-exempt 868 MHz bands, a power cap of 14 dBm and the duty-cycle limit. Firmware and build steps: `tools/heltec-modem/`. Flashing and use: `docs/RADIO_MODEM.md`. Protocol: `test/modem/README.md`.
+- **Radio (LoRa)**: Messenger talks to a Heltec WiFi LoRa 32 V3 running the SHTF modem firmware over USB (Web Serial, Chrome or Edge). The board enforces licence-exempt 868 MHz bands, a power cap of 14 dBm and the duty-cycle limit. Firmware and build steps: `tools/heltec-modem/`. Boards with RNode firmware 1.52 or later (T-Deck, T3-S3, T-Beam and others) work too; SHTF OS then keeps the same band, power and duty-cycle limits itself. Flashing and use: `docs/RADIO_MODEM.md`. Protocol: `test/modem/README.md`.
 - `tools/stun-server.py`: a small STUN server (Python 3.5 or later) for direct links across the internet.
 - **BASIC**: an **Examples** menu with `invaders.bas`, `asteroid_blast.bas` and `civ_freq.bas` built into the signed bundle.
 - Status: Messenger is new and experimental. It has not had an independent security review, has no forward secrecy, direct links show each side's network address to the other, and groups are not in yet. Chrome and Edge are tested; Firefox and Safari are not (they have no Web Serial, so no radio).
@@ -127,12 +144,12 @@ or removal of the newest records.
 
 
 ## v0.6 additions
-- **APRS** app (needs internet, user-initiated): send messages to other callsigns and compact (compressed) position beacons, poll for messages addressed to your callsign, and decode pasted packets. Connects to an APRS-IS server over WebSocket (default `wss://ametx.com:8888`); the APRS-IS passcode is calculated from your callsign. Every send shows the exact packet and needs confirmation; sending needs a licensed callsign that is yours. Auto-poll is off by default. Only servers in the signed Content-Security-Policy work; add one with `--aprs-server=wss://HOST:PORT` (the `--net` build allows any ws/wss host). APRS packets are public.
+- **APRS** app (user-initiated): receive APRS off the air with no internet, from a radio's audio output, a KISS TNC on a serial port or a recording (Mic-E positions included). Through APRS-IS, which needs the internet: send messages to other callsigns and compact (compressed) position beacons, poll for messages addressed to your callsign, and decode pasted packets. Connects to an APRS-IS server over WebSocket (default `wss://ametx.com:8888`); the APRS-IS passcode is calculated from your callsign. Every send shows the exact packet and needs confirmation; sending needs a licensed callsign that is yours. Auto-poll is off by default. Only servers in the signed Content-Security-Policy work; add one with `--aprs-server=wss://HOST:PORT` (the `--net` build allows any ws/wss host). APRS packets are public.
 - Fix: stray "null" in the Vault status bar.
 
 
 ## v0.5 additions
-- **Weather** app: Open-Meteo by default (free, no key). Search by city, airport code (IATA/ICAO, built-in table, works offline), lat,lon or Maidenhead locator; or use browser location or the Locator's latest position. Forecast and place-search hosts are settings but only hosts present in the signed Content-Security-Policy work; add more at build time with `--weather-host=HOST --geo-host=HOST`. Only coordinates rounded to about 1 km are sent, and only when you press Get weather.
+- **Weather** app: Open-Meteo by default (free, no key). Search by city, airport code (IATA/ICAO, built-in table, works offline), lat,lon or Maidenhead locator; or use browser location or the Locator's latest position. Forecast and place-search hosts are settings but only hosts present in the signed Content-Security-Policy work; add more at build time with `--weather-host=HOST --geo-host=HOST`. Only coordinates rounded to about 1 km are sent, and only when you press Get weather. Its Barometer section works with no internet: typed readings (hPa, mmHg or inHg, reduced to sea level from the altitude), the 3-hour tendency and a Zambretti outlook, logged to `Logs/pressure.csv`.
 - Credits and copyright in the boot screen, About (System app), signed manifest, page metadata and every source file.
 
 

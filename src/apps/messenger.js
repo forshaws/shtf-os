@@ -341,8 +341,10 @@
         const done = await codeDialog(c, code, 'Answer for ' + c.name, 'Last step: send ' + c.name + ' this ANSWER code. They paste it in the window where their OFFER code is shown, and the link starts.', null, [{ label: 'Cancel the link', value: false }, { label: 'Done', value: true, primary: true }]);
         if (!done) closeLink(l);
       }
-      // ---------------------------------------------------------------- radio: a USB LoRa modem (Web Serial), see src/lib-modem.js
-      const radio = { noDuty: false, state: 'off', port: null, reader: null, writer: null, parser: null, seq: 0, wait: new Map(), chain: Promise.resolve(), info: null, cfg: null, status: null, heard: 0, other: 0, notes: [], restUntil: 0, onChange: null, rxq: Promise.resolve(), poll: null };
+      // ---------------------------------------------------------------- radio: a USB LoRa board (Web Serial), see src/lib-modem.js
+      // kind 'shtf': the SHTF modem firmware, which keeps the duty-cycle rest itself. kind 'rnode': RNode firmware, which sends whatever
+      // it is given, so SHTF OS checks the band and power and keeps the rest (radio.restUntil) itself.
+      const radio = { noDuty: false, state: 'off', kind: null, port: null, reader: null, writer: null, parser: null, rn: null, rnWait: null, rnLt: null, seq: 0, wait: new Map(), chain: Promise.resolve(), info: null, cfg: null, status: null, heard: 0, other: 0, notes: [], restUntil: 0, onChange: null, rxq: Promise.resolve(), poll: null };
       const radioChanged = () => { drawSide(); drawMain(); if (radio.onChange) radio.onChange(); };
       const region = () => D.regionOf(radio.info ? radio.info.caps : 0);   // 'us' only when the connected modem is the 915 MHz build
       const presetCfg = p => { const P = D.presetsFor(region()), c = Object.assign({}, P[p] || P.standard); delete c.label; return c; };
@@ -351,6 +353,7 @@
       function rcmd(type, payload, ms) {
         const run = () => new Promise((res, rej) => {
           if (radio.state === 'off' || !radio.writer) return rej(new Error('The radio is not connected'));
+          if (radio.kind === 'rnode') return rej(new Error('That command is for the SHTF modem only'));   // an RNode would read it as a radio setting
           const seq = radio.seq = (radio.seq + 1) & 255;
           const t = setTimeout(() => { radio.wait.delete(seq); rej(new Error('The radio did not answer')); }, ms || 2500);
           radio.wait.set(seq, { res, rej, t });
@@ -359,22 +362,49 @@
         const p = radio.chain.then(run, run); radio.chain = p.catch(() => {}); return p;
       }
       function onFrame(f) {
-        if (f.type === D.R.RX) { radio.rxq = radio.rxq.then(() => radioIn(f.payload)).catch(() => {}); return; }
+        if (f.type === D.R.RX) { radio.rxq = radio.rxq.then(() => radioIn(D.readRx(f.payload).frame)).catch(() => {}); return; }
         if (f.type === D.R.TEST) {
           try { const t = D.readTest(f.payload); radio.notes.push({ ts: Date.now(), text: t.text }); radio.notes = radio.notes.slice(-5); K.ui.toast('Radio board test: ' + t.text + ' (from the board, not over the air)', 'ok'); } catch (e) { /* ignore */ }
           radioChanged(); drawMain(); return;
         }
         const w = radio.wait.get(f.seq); if (w) { clearTimeout(w.t); radio.wait.delete(f.seq); w.res(f); }
       }
+      // Sends bytes to an RNode and waits until it has answered every command in cmds (it answers under the same command byte).
+      function rnAsk(bytes, cmds, ms) {
+        const run = () => new Promise((res, rej) => {
+          if (radio.state === 'off' || !radio.writer) return rej(new Error('The radio is not connected'));
+          const w = radio.rnWait = { need: new Set(cmds), got: {}, res, rej, t: setTimeout(() => { if (radio.rnWait === w) radio.rnWait = null; rej(new Error('The radio did not answer')); }, ms) };
+          radio.writer.write(bytes).catch(e => { clearTimeout(w.t); if (radio.rnWait === w) radio.rnWait = null; rej(e); });
+        });
+        const p = radio.chain.then(run, run); radio.chain = p.catch(() => {}); return p;
+      }
+      function onRn(f) {
+        const C = D.RN.CMD;
+        if (f.cmd === C.DATA) { if (radio.kind === 'rnode') radio.rxq = radio.rxq.then(() => radioIn(f.data)).catch(() => {}); return; }
+        if (f.cmd === C.STAT_CHTM) { radio.rnLt = D.rnLongtermPct(f.data); if (radio.onChange) radio.onChange(); return; }
+        if (f.cmd === C.ERROR && radio.kind === 'rnode') { K.ui.toast('Radio: ' + (D.RN.ERRORS[f.data[0]] || 'error ' + f.data[0]), 'warn'); return; }
+        const w = radio.rnWait; if (!w || !w.need.has(f.cmd)) return;
+        w.got[f.cmd] = f.data; w.need.delete(f.cmd);
+        if (!w.need.size) { clearTimeout(w.t); radio.rnWait = null; w.res(w.got); }
+      }
       async function readLoop(port) {
         const rd = radio.reader = port.readable.getReader();
-        try { for (;;) { const { done, value } = await rd.read(); if (done) break; for (const f of radio.parser.push(value)) onFrame(f); } } catch (e) { /* unplugged */ }
+        try {
+          for (;;) {
+            const { done, value } = await rd.read(); if (done) break;
+            if (radio.kind !== 'rnode') for (const f of radio.parser.push(value)) onFrame(f);   // until the board is known, both parsers listen
+            if (radio.kind !== 'shtf') for (const f of radio.rn.push(value)) onRn(f);
+          }
+        } catch (e) { /* unplugged */ }
         try { rd.releaseLock(); } catch (e) { /* already released */ }
         if (radio.port === port) { await radioClose(); K.ui.toast('The radio was disconnected', 'warn'); }
       }
       async function radioClose() {
-        const p = radio.port; radio.port = null; radio.state = 'off'; clearInterval(radio.poll); radio.poll = null; radio.cfg = null; radio.info = null; radio.status = null; radio.noDuty = false;
+        // An RNode is switched off and told the host has left, as Reticulum does on detach: its radio stops, so nothing still queued in it goes out.
+        if (radio.kind === 'rnode' && radio.writer) { try { await radio.writer.write(Uint8Array.from([...D.rnFrame(D.RN.CMD.RADIO_STATE, [0]), ...D.rnFrame(D.RN.CMD.LEAVE, [0xFF])])); } catch (e) { /* unplugged */ } }
+        const p = radio.port; radio.port = null; radio.state = 'off'; radio.kind = null; radio.rnLt = null; clearInterval(radio.poll); radio.poll = null; radio.cfg = null; radio.info = null; radio.status = null; radio.noDuty = false;
         for (const w of radio.wait.values()) { clearTimeout(w.t); w.rej(new Error('The radio is not connected')); } radio.wait.clear();
+        if (radio.rnWait) { clearTimeout(radio.rnWait.t); radio.rnWait.rej(new Error('The radio is not connected')); radio.rnWait = null; }
         try { if (radio.reader) await radio.reader.cancel(); } catch (e) { /* closing */ }
         try { if (radio.writer) radio.writer.releaseLock(); } catch (e) { /* closing */ }
         radio.reader = radio.writer = null;
@@ -387,20 +417,49 @@
         let port; try { port = await navigator.serial.requestPort(); } catch (e) { return false; }
         try { await port.open({ baudRate: 115200 }); } catch (e) { K.ui.toast('Could not open the radio: ' + e.message, 'bad'); return false; }
         try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) { /* not all adapters */ }
-        radio.port = port; radio.writer = port.writable.getWriter(); radio.parser = new D.Parser(); radio.state = 'connecting'; radioChanged();
+        radio.port = port; radio.writer = port.writable.getWriter(); radio.parser = new D.Parser(); radio.rn = new D.RnParser(); radio.kind = null; radio.state = 'connecting'; radioChanged();
         readLoop(port);
-        let ack = null;
-        for (let i = 0; i < 8 && !ack && radio.port === port; i++) { try { const f = await rcmd(D.C.HELLO, D.hello(), 900); if (f.type === D.R.HELLO_ACK) ack = D.readHelloAck(f.payload); } catch (e) { /* the board may still be starting */ } }
+        // Each try asks "RNode?" first, then "SHTF modem?". The SHTF modem drops the RNode bytes (bad CRC). The other way round an RNode would
+        // take the HELLO as a frequency, so it is only sent after the RNode question went unanswered; if an RNode was still starting and
+        // takes it, the settings sent below replace it before the radio is switched on.
+        const RC = D.RN.CMD; let ack = null, rn = null;
+        for (let i = 0; i < 8 && !ack && !rn && radio.port === port; i++) {
+          try { rn = await rnAsk(D.rnDetect(), [RC.DETECT, RC.FW_VERSION, RC.PLATFORM], 500); break; } catch (e) { /* not an RNode, or still starting */ }
+          if (radio.port !== port) break;
+          try { const f = await rcmd(D.C.HELLO, D.hello(), 900); if (f.type === D.R.HELLO_ACK) ack = D.readHelloAck(f.payload); } catch (e) { /* the board may still be starting */ }
+        }
         if (radio.port !== port) return false;
-        if (!ack || ack.proto !== D.PROTO) { await radioClose(); K.ui.toast('That device did not answer as an SHTF radio modem. Is the modem firmware on the board?', 'bad'); return false; }
-        radio.info = ack; radio.state = 'ready';
+        if (rn) return rnStart(rn);
+        if (!ack || ack.proto !== D.PROTO) { await radioClose(); K.ui.toast('That device did not answer as an SHTF radio modem or an RNode. Is the modem firmware or RNode firmware on the board?', 'bad'); return false; }
+        radio.kind = 'shtf'; radio.info = ack; radio.state = 'ready';
         radio.poll = setInterval(async () => {   // keeps the board's screen showing "linked" and the counters fresh
           try { const f = await rcmd(D.C.STATUS, new Uint8Array(0), 4000); if (f.type === D.R.STATUS) { radio.status = D.readStatus(f.payload); if (radio.onChange) radio.onChange(); } } catch (e) { /* the read loop notices an unplugged board */ }
         }, 5000);
         const ok = await radioApply(); radioChanged(); return ok;
       }
+      async function rnStart(rn) {
+        const RC = D.RN.CMD, fw = rn[RC.FW_VERSION], min = D.RN.MIN_FW;
+        const old = fw.length !== 2 || fw[0] < min[0] || (fw[0] === min[0] && fw[1] < min[1]);
+        if (rn[RC.DETECT][0] !== D.RN.DETECT_RESP || old) {
+          await radioClose(); K.ui.toast(old ? 'This RNode firmware is older than ' + min.join('.') + '. Update it with rnodeconf first.' : 'That device did not answer as an RNode.', 'bad'); return false;
+        }
+        let board = null;
+        try { board = (await rnAsk(D.rnFrame(RC.BOARD, [0]), [RC.BOARD], 800))[RC.BOARD][0]; } catch (e) { /* firmware that does not report its board */ }
+        radio.kind = 'rnode'; radio.info = { fw: fw[0] + '.' + fw[1], platform: rn[RC.PLATFORM][0], board, caps: 0 }; radio.state = 'ready';
+        const ok = await radioApply(); radioChanged(); return ok;
+      }
       async function radioApply() {
         const chk = D.checkConfig(Object.assign({}, wantedCfg(), { noDuty: !!radio.noDuty && !!radio.info && !!(radio.info.caps & D.CAP.NO_DUTY) }), region()); if (!chk.ok) { K.ui.toast('Radio settings: ' + chk.error, 'bad'); return false; }
+        if (radio.kind === 'rnode') {   // each value must come back as sent; until all have, radio.cfg stays empty and nothing is sent
+          radio.cfg = null;
+          try {
+            for (const st of D.rnSetup(chk.cfg)) {
+              const got = await rnAsk(D.rnFrame(st.cmd, st.data), [st.cmd], 1500);
+              if (!D.rnEchoOk(st, got[st.cmd])) { K.ui.toast('The RNode did not take the radio settings (command ' + st.cmd + ')', 'bad'); return false; }
+            }
+          } catch (e) { K.ui.toast('Radio: ' + e.message, 'bad'); return false; }
+          radio.cfg = chk.cfg; radioChanged(); return true;
+        }
         try {
           const f = await rcmd(D.C.CONFIG, D.cfgBytes(chk.cfg), 3000);
           if (f.type !== D.R.CONFIG_OK) { K.ui.toast('The radio refused those settings (code ' + (f.payload[0] || '?') + ')', 'bad'); radio.cfg = null; return false; }
@@ -409,15 +468,26 @@
       }
       async function radioTx(wire) {
         if (radio.state !== 'ready' || !radio.cfg) return { ok: false, why: 'off' };
+        if (radio.kind === 'rnode') return rnTx(wire);
         let f; try { f = await rcmd(D.C.TX, wire, 25000); } catch (e) { return { ok: false, why: 'fail', msg: e.message }; }
         if (f.type === D.R.TX_DONE) { const d = D.readTxDone(f.payload); radio.restUntil = Date.now() + d.waitMs; return { ok: true, airtimeMs: d.airtimeMs, waitMs: d.waitMs }; }
         if (f.type === D.R.TX_REFUSED) { const d = D.readRefused(f.payload); return d.reason === D.REFUSED.DUTY ? { ok: false, why: 'rest', waitMs: d.waitMs } : { ok: false, why: 'fail', msg: 'the radio refused to send (reason ' + d.reason + ')' }; }
         return { ok: false, why: 'fail', msg: 'the radio reported an error (' + (f.payload[0] || '?') + ')' };
       }
+      // The rest after each packet, as the SHTF modem keeps it: air time x (1000 - duty) / duty, with the air time worked out the way the
+      // RNode sends it. It starts when the packet is handed over; the RNode's own one-hour lock (set in rnSetup) is the second guard.
+      async function rnTx(wire) {
+        if (wire.length > D.RN.MTU) return { ok: false, why: 'fail', msg: 'the packet is too long for the radio' };
+        const now = Date.now(); if (now < radio.restUntil) return { ok: false, why: 'rest', waitMs: radio.restUntil - now };
+        const air = Math.ceil(D.rnAirtimeMs(radio.cfg, wire.length)), rest = D.restMs(air, radio.cfg.duty);
+        radio.restUntil = now + air + rest;   // set before the write, so a second packet cannot start during it
+        try { await radio.writer.write(D.rnFrame(D.RN.CMD.DATA, wire)); } catch (e) { return { ok: false, why: 'fail', msg: e.message }; }
+        return { ok: true, airtimeMs: air, waitMs: rest };
+      }
       const restText = ms => 'The radio is resting for ' + Math.ceil(ms / 1000) + ' s to stay within its duty-cycle limit.';
-      async function radioIn(payload) {
+      async function radioIn(wire) {
         if (!me) return;
-        const rx = D.readRx(payload), wire = rx.frame; radio.heard++;
+        radio.heard++;
         if (wire.length < 100 || wire[0] !== M.VERSION || !M.eq(wire.subarray(1, 5), await M.recipientHint(me.x.pk))) { radio.other++; radioChanged(); return; }
         const rep = { good: [], bad: [] }, c = await handle(wire, rep, null, true);
         loadIndex(); drawSide(); drawMain(); radioChanged();
@@ -441,10 +511,11 @@
         const draw = () => {
           K.clear(body);
           const st = radio.state, info = radio.info;
-          body.append(h('div', { style: { marginBottom: '8px' } }, st === 'ready' ? [h('b', { class: 'ok' }, '● Connected'), ' ' + (D.BOARDS[info.board] || 'radio modem') + ', firmware ' + info.fw] : st === 'connecting' ? '… connecting' : 'No radio connected.'),
+          const rnode = st === 'ready' && radio.kind === 'rnode';
+          body.append(h('div', { style: { marginBottom: '8px' } }, st === 'ready' ? [h('b', { class: 'ok' }, '● Connected'), rnode ? ' ' + (D.RN.BOARDS[info.board] || 'RNode') + ', RNode firmware ' + info.fw + ' (' + (D.RN.PLATFORMS[info.platform] || 'unknown chip') + ')' : ' ' + (D.BOARDS[info.board] || 'radio modem') + ', firmware ' + info.fw] : st === 'connecting' ? '… connecting' : 'No radio connected.'),
             h('div', { class: 'row', style: { marginBottom: '8px' } }, st === 'off' ? btn('Connect radio', async () => { await radioConnect(); draw(); }, true) : btn('Disconnect', async () => { await radioClose(); draw(); }),
-              st === 'ready' ? btn('Refresh status', async () => { try { const f = await rcmd(D.C.STATUS, new Uint8Array(0), 2000); if (f.type === D.R.STATUS) radio.status = D.readStatus(f.payload); } catch (e) { /* shown below */ } draw(); }) : null),
-            h('div', { class: 'mut', style: { fontSize: '12px', marginBottom: '8px' } }, 'Needs Chrome or Edge, and the SHTF modem firmware on a Heltec WiFi LoRa 32 V3 (see tools/heltec-modem/README.md). The board only moves sealed packets. Keys never leave this computer.'));
+              st === 'ready' && !rnode ? btn('Refresh status', async () => { try { const f = await rcmd(D.C.STATUS, new Uint8Array(0), 2000); if (f.type === D.R.STATUS) radio.status = D.readStatus(f.payload); } catch (e) { /* shown below */ } draw(); }) : null),
+            h('div', { class: 'mut', style: { fontSize: '12px', marginBottom: '8px' } }, 'Needs Chrome or Edge, and either the SHTF modem firmware on a Heltec WiFi LoRa 32 V3 (see tools/heltec-modem/README.md) or RNode firmware ' + D.RN.MIN_FW.join('.') + ' or newer on any board it supports. The board only moves sealed packets. Keys never leave this computer. An RNode only talks to other RNodes, not to boards with the SHTF modem firmware.'));
           const w = wantedCfg(), pre = h('select', { class: 'inp', style: { width: 'auto' }, onchange: e => { settings.radio.preset = e.target.value; if (e.target.value === 'custom') settings.radio.cfg = settings.radio.cfg || presetCfg('standard'); draw(); } },
             [...Object.keys(D.presetsFor(region())).map(k => h('option', { value: k, selected: settings.radio.preset === k }, D.presetsFor(region())[k].label)), h('option', { value: 'custom', selected: settings.radio.preset === 'custom' }, 'Custom (advanced)')]);
           body.append(h('label', { class: 'mut', style: { fontSize: '12px' } }, 'Radio settings. Both ends must use the same.'), h('div', null, pre));
@@ -455,8 +526,8 @@
             f = () => ({ freqKHz: Math.round(parseFloat(fr.value) * 1000), bw: +bw.value, sf: parseInt(sf.value, 10), cr: parseInt(cr.value, 10), power: parseInt(pw.value, 10), sync: parseInt(sy.value, 16 * /^0x/i.test(sy.value) || 10), preamble: parseInt(pa.value, 10), duty: Math.round(parseFloat(du.value) * 10) });
             body.append(h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '6px', marginTop: '6px', alignItems: 'center' } }, 'MHz', fr, bw, 'SF', sf, 'CR 4/', cr, 'dBm', pw, 'sync', sy, 'preamble', pa, 'duty %', du));
           }
-          const t117 = D.airtimeMs(w, 117), t245 = D.airtimeMs(w, 245);
-          body.append(h('div', { class: 'mut', style: { fontSize: '12px', margin: '6px 0' } }, 'About ' + (t117 / 1000).toFixed(1) + ' to ' + (t245 / 1000).toFixed(1) + ' s on air per message. ' + (w.duty >= 1000 ? 'There is no rest between messages on this band.' : 'After each message the radio waits up to ' + Math.round(1000 / w.duty) + ' times the air time before it sends the next (the duty-cycle limit, enforced inside the radio).')),
+          const air = rnode ? D.rnAirtimeMs : D.airtimeMs, t117 = air(w, 117), t245 = air(w, 245);
+          body.append(h('div', { class: 'mut', style: { fontSize: '12px', margin: '6px 0' } }, 'About ' + (t117 / 1000).toFixed(1) + ' to ' + (t245 / 1000).toFixed(1) + ' s on air per message. ' + (w.duty >= 1000 ? 'There is no rest between messages on this band.' : 'After each message the radio waits up to ' + Math.round(1000 / w.duty) + ' times the air time before it sends the next (the duty-cycle limit, ' + (rnode ? 'kept by SHTF OS, with the RNode\'s own one-hour limit set to the same share' : 'enforced inside the radio') + ').')),
             h('div', { class: 'mut', style: { fontSize: '12px', marginBottom: '6px' } }, region() === 'us' ? 'Sealed messages only go on the licence-free 902-928 MHz band (FCC Part 15 / Canada RSS-247 rules; you are responsible for meeting them). Never use amateur-radio frequencies or privileges for them: the 33 cm amateur band overlaps this range.' : 'Sealed messages only go on licence-exempt 868 MHz channels. Never put them on amateur-radio frequencies: that is not allowed under the UK licence.'));
           if (st === 'ready' && info && (info.caps & D.CAP.NO_DUTY) && region() === 'eu') {
             const ov = h('input', { type: 'checkbox', checked: !!radio.noDuty, onchange: async e => { radio.noDuty = e.target.checked; if (radio.noDuty) K.ui.toast('Duty-cycle rest is OFF until you disconnect. For bench testing only.', 'warn'); await radioApply(); draw(); } });
@@ -468,9 +539,11 @@
           }, true), msg);
           if (st === 'ready') {
             const s = radio.status, ec = radio.cfg;
-            body.append(h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '8px' } }, ec ? 'In use: ' + (ec.freqKHz / 1000).toFixed(3) + ' MHz, SF' + ec.sf + ', ' + D.BW_KHZ[ec.bw] + ' kHz, ' + ec.power + ' dBm, duty ' + (ec.noDuty ? 'limit OFF (testing)' : ec.duty / 10 + ' %') : 'Not configured yet.'),
-              h('div', { class: 'mut', style: { fontSize: '12px' } }, 'Heard ' + radio.heard + ' packets, ' + radio.other + ' not for you (counted, not stored).' + (s ? ' Board: sent ' + s.txCount + ', received ' + s.rxCount + ', damaged ' + s.rxBad + (s.waitMs ? ', resting ' + Math.ceil(s.waitMs / 1000) + ' s' : '') + '.' : '')),
-              h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '6px' } }, 'Test: hold the PRG button on the board for about 1.5 seconds. A test message appears here and in your chat. It comes from the board itself, not over the air.'));
+            const left = radio.restUntil - Date.now();
+            body.append(h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '8px' } }, ec ? 'In use: ' + (ec.freqKHz / 1000).toFixed(3) + ' MHz, SF' + ec.sf + ', ' + D.BW_KHZ[ec.bw] + ' kHz, ' + ec.power + ' dBm, duty ' + (ec.noDuty ? 'limit OFF (testing)' : ec.duty / 10 + ' %') + (rnode ? '. Sync word and preamble are set by the RNode firmware.' : '') : 'Not configured yet.'),
+              h('div', { class: 'mut', style: { fontSize: '12px' } }, 'Heard ' + radio.heard + ' packets, ' + radio.other + ' not for you (counted, not stored).' + (s ? ' Board: sent ' + s.txCount + ', received ' + s.rxCount + ', damaged ' + s.rxBad + (s.waitMs ? ', resting ' + Math.ceil(s.waitMs / 1000) + ' s' : '') + '.' : '')
+                + (rnode ? (radio.rnLt !== null ? ' The RNode counts ' + radio.rnLt.toFixed(2) + ' % air time over the last hour.' : '') + (left > 0 ? ' Resting ' + Math.ceil(left / 1000) + ' s.' : '') : '')));
+            if (!rnode) body.append(h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '6px' } }, 'Test: hold the PRG button on the board for about 1.5 seconds. A test message appears here and in your chat. It comes from the board itself, not over the air.'));
           }
           radio.notes.slice(-3).forEach(n => body.append(h('div', { style: { fontSize: '12px', marginTop: '4px' } }, '▸ ' + new Date(n.ts).toLocaleTimeString() + ' board test: ' + n.text)));
         };

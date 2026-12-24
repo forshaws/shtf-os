@@ -56,9 +56,27 @@ Both ends need the same radio settings. The standard preset is 869.525 MHz, SF9,
 ## The board's buttons and screens
 
 * The board has one usable button, PRG. RST only restarts the board.
-* PRG, short press: next screen (Home, Radio settings, Duty cycle, Activity, three Help pages, About). The page number is at the bottom right.
-* PRG, hold for 1.5 seconds: the action named at the bottom left. On Home ("hold:test") it sends a test message to Messenger, "SHTF radio test OK". It comes from the board over USB and does not use the radio, and it proves the USB link. On Activity ("hold:clear") it resets the counters.
+* PRG, short press: next screen (Home, Radio settings, Duty cycle, Activity, Relay, three Help pages, About). The page number is at the bottom right.
+* PRG, hold for 1.5 seconds: the action named at the bottom left. On Home ("hold:test") it sends a test message to Messenger, "SHTF radio test OK". It comes from the board over USB and does not use the radio, and it proves the USB link. On Activity ("hold:clear") it resets the counters. On Relay ("hold:on/off") it switches relay mode (next section).
 * The screen sleeps after a minute and wakes on a press or radio activity.
+
+## Hilltop relay
+
+A board on high ground can repeat messages between people who cannot hear each other, for example two valleys on either side of a ridge. It needs firmware 0.4.0 or later, power (a USB power bank or a small solar panel with a battery) and no computer.
+
+1. Connect the board to Messenger once, with the radio settings your group uses, so it learns them. It keeps them in its flash. Without this step it uses the standard preset of its band: 869.525 MHz, SF9, 125 kHz, 14 dBm on the 868 MHz image, 915.000 MHz, SF10, 500 kHz, 14 dBm on the 915 MHz image.
+2. On the board, press PRG until the **Relay** screen shows, then hold PRG for 1.5 seconds. The screen shows "RELAY ON". The choice is kept after a power cut.
+3. Put the board where it can see both sides, with its antenna upright and clear of metal. Unplug it from the computer: while Messenger is linked over USB, the board is a normal modem and does not relay.
+
+How it behaves:
+
+* Every sealed message it hears is sent again once, byte for byte. Other traffic on the channel (anything a Messenger would not accept) is ignored, so it cannot fill the relay's queue or use up its airtime. Messages stay sealed: the relay cannot read them and holds no keys. Receipts are relayed the same way, so "delivered" still works across the relay.
+* It waits 0.3 to 2 seconds (random) before sending, so the sender's radio is listening again and two relays do not send at the same moment. If it hears another relay send the same packet while it waits, it does not send it.
+* It remembers each packet for 2 minutes and never repeats it twice in that time, so relays that hear each other cannot pass a packet back and forth. A message that Messenger sends again later from its Outbox is relayed again.
+* Its own sends count against the duty cycle like any other, always with the rest, even if a host had switched the rest off for testing. A relay therefore uses its own share of the band's airtime. At most 8 packets wait; if more arrive, the ones heard first are dropped.
+* Messenger shows a relayed copy of a message it already has as "already received", and ignores relayed copies of its own messages.
+* The Relay screen counts packets relayed and skipped (heard from another relay first, or dropped from a full queue).
+* The board is not power-optimised: its processor stays awake to listen. Measure the current of your board before sizing a battery or solar panel.
 
 ## North America (915 MHz)
 
@@ -74,12 +92,29 @@ For 902-928 MHz use the 915 MHz image (`shtf-modem-heltec-v3-us-<version>.bin`) 
 
 Sealed messages must never be sent on amateur-radio frequencies. Check the rules for licence-exempt devices where you are.
 
+## Boards with RNode firmware
+
+Messenger also works with a board running RNode firmware (the firmware Reticulum uses), version 1.52 or later: for example a LilyGO T-Deck, T3-S3 or T-Beam, a Heltec V3 or V4, or a RAK4631. Nothing needs to be flashed if RNode firmware is already on it, and SHTF OS changes nothing stored on the board. **Connect radio** finds out which firmware the board has and shows the board and firmware version.
+
+* An RNode only talks to other RNodes. The firmware fixes its sync word, so it cannot hear boards with the SHTF modem firmware and they cannot hear it. Both ends need RNode firmware and the same settings.
+* The RNode sends whatever it is told, so SHTF OS keeps the limits itself. Settings outside the bands and power cap above are never sent to the board. After each message SHTF OS keeps the same rest the SHTF modem keeps, worked out from the air time the RNode really uses.
+* As a second guard, SHTF OS sets the RNode's own one-hour air-time limit to the band's share (10 % for the standard preset), so the board itself holds packets back if more is ever sent. The Radio dialog shows the air time the RNode has counted over the last hour.
+* The rest carries on across a disconnect, a reconnect or a change of settings.
+* **Disconnect** switches the RNode's radio off and tells it the host has gone, as Reticulum does. Anything still queued in the board is not sent.
+* The bench-testing box and the PRG test message belong to the SHTF modem and are not shown for an RNode.
+* Reticulum uses the same sync word. Reticulum nodes on the same channel and settings receive these packets but cannot read them, and Messenger counts Reticulum packets as "not for you" and throws them away. To keep the two apart, use a channel your local Reticulum network does not use.
+* A board built for 915 MHz (such as the 915 MHz T3-S3) tunes to 868 MHz, but its antenna and filter are matched for 915 MHz, so it reaches less far. SHTF OS still only uses the 868 MHz channels.
+
+The protocol details are in `test/modem/README.md`.
+
 ## Troubleshooting
 
 | Problem | What to try |
 |---|---|
 | No port in the chooser | Another cable. Close other programs that use the port (Arduino IDE, a serial monitor). Install the CP210x driver. |
-| "That device did not answer as an SHTF radio modem" | The firmware is not on the board, or it is still starting. Reflash, press RST, try again. |
+| "That device did not answer as an SHTF radio modem or an RNode" | The firmware is not on the board, or it is still starting. Reflash, press RST, try again. |
+| "This RNode firmware is older than 1.52" | Update the RNode firmware with `rnodeconf --update`. |
+| "The RNode did not take the radio settings" | The board answered with another value than SHTF OS sent, so it is not used. `rnodeconf --info` shows what the board supports. |
 | Connected, but nothing is received | Both boards need the same settings and the same firmware. Check the Radio dialog on both. Boards running MeshCore or Meshtastic use other settings and will not hear this. |
 | "The radio is resting" | The duty-cycle limit. Wait the time shown. |
 | Browser has no Radio button | Radio needs Chrome or Edge. |
