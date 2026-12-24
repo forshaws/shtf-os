@@ -397,10 +397,10 @@ LIM SPJC -12.02 -77.11 Lima`;
           if (!tn) msg.append(h('div', { class: 'mut' }, 'Trend and outlook need a reading from 1 to 4 hours before the newest one.'));
           else {
             const z = W.zambretti(last.p, tn.trend);
-            msg.append(h('div', null, `Last 3 hours: ${tn.change3h > 0 ? '+' : ''}${tn.change3h.toFixed(1)} hPa, ${tn.words}` + (Math.abs(tn.hours - 3) > 0.25 ? ` (from ${tn.hours.toFixed(1)} hours of readings)` : '')),
+            msg.append(...[h('div', null, `Last 3 hours: ${tn.change3h > 0 ? '+' : ''}${tn.change3h.toFixed(1)} hPa, ${tn.words}` + (Math.abs(tn.hours - 3) > 0.25 ? ` (from ${tn.hours.toFixed(1)} hours of readings)` : '')),
               h('div', { style: { fontSize: '16px', margin: '4px 0' } }, 'Outlook, next 12 hours: ', h('b', null, z.text)),
               tn.change3h <= -3.6 ? h('div', { class: 'bad' }, 'A fall this fast usually comes before strong wind and rain within hours.') : null,
-              z.outside ? h('div', { class: 'warn' }, 'This pressure is outside the range the method was made for, so the outlook is less reliable.') : null);
+              z.outside ? h('div', { class: 'warn' }, 'This pressure is outside the range the method was made for, so the outlook is less reliable.') : null].filter(Boolean));   // append() would print a null as the text "null"
           }
           list.append('Recent: ' + rs.slice(-6).reverse().map(r => new Date(r.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' ' + r.p.toFixed(1)).join(' · ') + ` (hPa at sea level; all readings in ${BARO})`);
         }

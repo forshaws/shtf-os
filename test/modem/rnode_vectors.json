@@ -1,0 +1,83 @@
+{
+ "rns": "1.6.2",
+ "min_fw": [
+  1,
+  52
+ ],
+ "cases": [
+  {
+   "name": "standard",
+   "cfg": {
+    "freqKHz": 869525,
+    "bw": 1,
+    "sf": 9,
+    "cr": 5,
+    "power": 14,
+    "duty": 100
+   },
+   "setup": "c00133d3e608c0c0020001e848c0c0030ec0c00409c0c00505c0c00b0000c0c00c03e8c0c00601c0",
+   "detect": "c00873c05000c04800c04900c0",
+   "leave": "c00affc0"
+  },
+  {
+   "name": "far",
+   "cfg": {
+    "freqKHz": 869525,
+    "bw": 1,
+    "sf": 11,
+    "cr": 5,
+    "power": 14,
+    "duty": 100
+   },
+   "setup": "c00133d3e608c0c0020001e848c0c0030ec0c0040bc0c00505c0c00b0000c0c00c03e8c0c00601c0",
+   "detect": "c00873c05000c04800c04900c0",
+   "leave": "c00affc0"
+  },
+  {
+   "name": "low-band",
+   "cfg": {
+    "freqKHz": 868300,
+    "bw": 1,
+    "sf": 7,
+    "cr": 8,
+    "power": 2,
+    "duty": 10
+   },
+   "setup": "c00133c134e0c0c0020001e848c0c00302c0c00407c0c00508c0c00b0000c0c00c0064c0c00601c0",
+   "detect": "c00873c05000c04800c04900c0",
+   "leave": "c00affc0"
+  },
+  {
+   "name": "mid-band",
+   "cfg": {
+    "freqKHz": 869000,
+    "bw": 0,
+    "sf": 12,
+    "cr": 6,
+    "power": 10,
+    "duty": 1
+   },
+   "setup": "c00133cbe340c0c0020000f424c0c0030ac0c0040cc0c00506c0c00b0000c0c00c000ac0c00601c0",
+   "detect": "c00873c05000c04800c04900c0",
+   "leave": "c00affc0"
+  },
+  {
+   "name": "escapes",
+   "cfg": {
+    "freqKHz": 868277,
+    "bw": 1,
+    "sf": 9,
+    "cr": 5,
+    "power": 14,
+    "duty": 10
+   },
+   "setup": "c00133dbdcdbdd08c0c0020001e848c0c0030ec0c00409c0c00505c0c00b0000c0c00c0064c0c00601c0",
+   "detect": "c00873c05000c04800c04900c0",
+   "leave": "c00affc0"
+  }
+ ],
+ "data": {
+  "payload": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374c0dbdcdd",
+  "wire": "c000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374dbdcdbdddcddc0"
+ }
+}

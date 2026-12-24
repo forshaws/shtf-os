@@ -1,7 +1,8 @@
 // SHTF OS — © 2026 Scot D Forshaw. SPDX-License-Identifier: Apache-2.0
 'use strict';
-// APRS. Optional and user-initiated: nothing connects until you press Poll / Send.
-// Talks to an APRS-IS server over WebSocket (no proxy needed if the server offers it). Needs internet.
+// APRS. Optional and user-initiated: nothing connects until you press Poll / Send / Listen.
+// Talks to an APRS-IS server over WebSocket (no proxy needed if the server offers it), which needs internet,
+// or receives off the air with no internet: 1200-baud audio from any FM radio, or a KISS TNC on a serial port.
 // Sends only what you confirm. APRS packets are PUBLIC: anyone can see them on aprs.fi and similar sites.
 // Transmitting requires an amateur radio licence and your own callsign.
 (() => {
@@ -93,12 +94,12 @@
     const p = m[3], t = p[0];
     if (t === ':') {
       const mm = /^:(.{9}):(.*)$/s.exec(p);
-      if (mm) { r.kind = 'message'; r.addressee = mm[1].trim().toUpperCase(); let text = mm[2], id = ''; const ix = text.lastIndexOf('{'); if (ix >= 0 && /^[A-Za-z0-9]{1,5}\}?/.test(text.slice(ix + 1))) { id = text.slice(ix + 1).replace(/\}.*$/, ''); text = text.slice(0, ix); } r.text = text; r.id = id;
+      if (mm) { r.kind = 'message'; r.addressee = mm[1].trim().toUpperCase(); let text = mm[2], id = ''; const ix = text.lastIndexOf('{'), rest = ix >= 0 ? text.slice(ix + 1).trimEnd() : ''; if (/^[A-Za-z0-9]{1,5}(\}[A-Za-z0-9]{0,2})?$/.test(rest)) { id = rest.replace(/\}.*$/, ''); text = text.slice(0, ix); } r.text = text; r.id = id;
         const ak = /^(ack|rej)([A-Za-z0-9]{1,5})$/.exec(text); if (ak) { r.ctl = ak[1]; r.ctlId = ak[2]; }
         r.info = `to ${r.addressee}: ${text}${id ? ' {' + id : ''}`; return r; }
     }
     if (t === '>') { r.kind = 'status'; r.info = p.slice(1); return r; }
-    if (t === '`' || t === "'") { r.kind = 'mic-e'; r.info = 'Mic-E position (not decoded here)'; return r; }
+    if ((t === '`' || t === "'") && p.length >= 9) { if (micE(r, p)) return r; r.kind = 'mic-e'; r.info = 'Mic-E position (destination field not valid)'; return r; }
     if (t === ';') { r.kind = 'object'; r.info = p.slice(1, 10).trim() + ' ' + p.slice(10).replace(/^[*_]/, '').slice(0, 60); return r; }
     if (t === '_') { r.kind = 'weather'; r.info = wx(p); return r; }
     if ('!=/@'.includes(t)) {
@@ -114,6 +115,25 @@
     }
     r.info = p.slice(0, 80); return r;
   };
+  // Mic-E (APRS 1.01 chapter 10): latitude and message bits in the destination callsign, longitude, speed and course
+  // in the first bytes of the information field. Most handheld and mobile APRS radios send positions this way.
+  function micE(r, p) {
+    const d = r.to.split('-')[0].toUpperCase(); if (d.length !== 6 || !/^[0-9A-LP-Z]{6}$/.test(d) || /[A-K]/.test(d.slice(3))) return false;
+    const dig = d.split('').map(ch => /[0-9]/.test(ch) ? +ch : /[A-J]/.test(ch) ? ch.charCodeAt(0) - 65 : /[P-Y]/.test(ch) ? ch.charCodeAt(0) - 80 : 0);
+    const hi = i => d[i] >= 'P';                                   // P-Z: north, +100 degrees, west
+    let lat = dig[0] * 10 + dig[1] + (dig[2] * 10 + dig[3] + (dig[4] * 10 + dig[5]) / 100) / 60; if (!hi(3)) lat = -lat;
+    const b = i => p.charCodeAt(i) - 28;
+    let lo = b(1) + (hi(4) ? 100 : 0); if (lo >= 180 && lo <= 189) lo -= 80; else if (lo >= 190 && lo <= 199) lo -= 190;
+    let lm = b(2); if (lm >= 60) lm -= 60;
+    let lon = lo + (lm + b(3) / 100) / 60; if (hi(5)) lon = -lon;
+    let kn = b(4) * 10 + Math.floor(b(5) / 10), crs = (b(5) % 10) * 100 + b(6); if (kn >= 800) kn -= 800; if (crs >= 400) crs -= 400;
+    if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) return false;
+    let comment = p.slice(9), alt = null; const am = /^(.?)([!-{]{3})\}/.exec(comment);
+    if (am) { alt = unb91(am[2]) - 10000; comment = am[1] + comment.slice(am[0].length); }
+    Object.assign(r, { kind: 'position', lat, lon, symbol: p[8] + p[7], comment, speedKn: kn, course: crs, alt });
+    r.info = `${lat.toFixed(4)}, ${lon.toFixed(4)}  ${kn ? Math.round(kn * 1.852) + ' km/h ' + crs + '°  ' : ''}${alt != null ? alt + ' m  ' : ''}${comment}`.trim();
+    return true;
+  }
   function wx(s) {
     const o = []; let m;
     if ((m = /(\d{3}|\.\.\.)\/(\d{3}|\.\.\.)/.exec(s)) && m[1] !== '...') o.push(`wind ${+m[1]}° ${+m[2]} mph`); else if ((m = /c(\d{3})s(\d{3})/.exec(s))) o.push(`wind ${+m[1]}° ${+m[2]} mph`);
@@ -124,6 +144,76 @@
     return o.join(', ');
   }
 
+  // ---------- receive: audio from a radio -> AX.25 frames ----------
+  // Bell 202 demodulator: band-pass around the two tones, then each tone's amplitude from a one-bit sliding correlator,
+  // divided by its own slowly decaying peak (FM de-emphasis leaves 2200 Hz several dB weaker than 1200 Hz), a light
+  // low-pass on the difference, a digital PLL for the bit clock, NRZI, HDLC flags and bit unstuffing. Only frames whose
+  // AX.25 FCS is correct are passed on. Constants were chosen on Dire Wolf's gen_packets noise test (see the commit).
+  A.demod = (rate, onFrame) => {
+    const n = Math.round(rate / 1200), ring = new Float64Array(n * 4), sum = new Float64Array(4), wm = 2 * Math.PI * 1200 / rate, ws = 2 * Math.PI * 2200 / rate;
+    const decay = Math.exp(-1 / (rate * 0.5)), step = 1200 / rate, lpa = 1 - Math.exp(-1 / (rate * 75e-6));
+    const w0 = 2 * Math.PI * 1700 / rate, al = Math.sin(w0) / 2, a0 = 1 + al, b0 = al / a0, a1 = -2 * Math.cos(w0) / a0, a2 = (1 - al) / a0;   // RBJ band-pass, Q = 1
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0, lp = 0;
+    let k = 0, cnt = 0, pm = 0, ps = 0, pkm = 1e-9, pks = 1e-9, ph = 0, last = 0, tone = 0, ones = 0, cur = 0, nb = 0, inF = false, frame = [];
+    const bit = b => {
+      if (b) { if (++ones > 6) inF = false; }
+      else {
+        if (ones === 6) {
+          if (inF && nb === 7 && frame.length >= 18) { const L = frame.length, f = Uint8Array.from(frame); if (A.crc16(f.subarray(0, L - 2)) === (f[L - 2] | f[L - 1] << 8)) onFrame(f.subarray(0, L - 2)); }
+          inF = true; frame = []; cur = 0; nb = 0; ones = 0; return;
+        }
+        const stuffed = ones === 5; ones = 0; if (stuffed) return;
+      }
+      if (!inF) return;
+      cur |= b << nb; if (++nb === 8) { frame.push(cur); cur = 0; nb = 0; if (frame.length > 340) inF = false; }
+    };
+    return samples => {
+      for (let i = 0; i < samples.length; i++) {
+        const x = b0 * (samples[i] - x2) - a1 * y1 - a2 * y2; x2 = x1; x1 = samples[i]; y2 = y1; y1 = x;
+        const o = k * 4, v0 = x * Math.cos(pm), v1 = x * Math.sin(pm), v2 = x * Math.cos(ps), v3 = x * Math.sin(ps);
+        sum[0] += v0 - ring[o]; sum[1] += v1 - ring[o + 1]; sum[2] += v2 - ring[o + 2]; sum[3] += v3 - ring[o + 3];
+        ring[o] = v0; ring[o + 1] = v1; ring[o + 2] = v2; ring[o + 3] = v3;
+        if (++k === n) k = 0;
+        if (++cnt === rate) { cnt = 0; sum.fill(0); for (let j = 0; j < ring.length; j++) sum[j & 3] += ring[j]; }   // stop float drift
+        pm += wm; if (pm > 6.283185307179586) pm -= 6.283185307179586; ps += ws; if (ps > 6.283185307179586) ps -= 6.283185307179586;
+        const am = Math.hypot(sum[0], sum[1]), as = Math.hypot(sum[2], sum[3]);
+        pkm = Math.max(am, pkm * decay); pks = Math.max(as, pks * decay);
+        lp += lpa * (am / pkm - as / pks - lp);
+        const sgn = lp >= 0 ? 1 : 0;
+        if (sgn !== last) { ph *= inF ? 0.85 : 0.6; last = sgn; }
+        ph += step;
+        if (ph >= 0.5) { ph -= 1; bit(sgn === tone ? 1 : 0); tone = sgn; }
+      }
+    };
+  };
+  // AX.25 UI frame (no FCS) -> TNC2 text "FROM>TO,DIGI*,DIGI:payload", or null for anything else. A CR or LF at the end of
+  // the payload is dropped: some radios and TNCs add one, and APRS-IS lines never carry it (a message id would end in it).
+  A.unax25 = f => {
+    const addr = []; let i = 0;
+    for (;;) {
+      if (i + 7 > f.length || addr.length > 9) return null;
+      let call = ''; for (let j = 0; j < 6; j++) { const c = f[i + j] >> 1; if (c !== 32) call += String.fromCharCode(c); }
+      const ssid = (f[i + 6] >> 1) & 15; if (!/^[A-Z0-9]{1,6}$/.test(call)) return null;
+      addr.push({ call: call + (ssid ? '-' + ssid : ''), rep: f[i + 6] & 0x80 }); i += 7;
+      if (f[i - 1] & 1) break;
+    }
+    if (addr.length < 2 || f[i] !== 0x03 || f[i + 1] !== 0xf0) return null;
+    const digis = addr.slice(2); let lastRep = -1; digis.forEach((a, j) => { if (a.rep) lastRep = j; });
+    return `${addr[1].call}>${[addr[0].call, ...digis.map((a, j) => a.call + (j === lastRep ? '*' : ''))].join(',')}:${String.fromCharCode(...f.subarray(i + 2)).split(/[\r\n]/)[0]}`;   // a packet ends at the first CR or LF, as on APRS-IS
+  };
+  // KISS byte stream from a TNC -> AX.25 frames (data frames on any port)
+  A.kiss = onFrame => {
+    let buf = [], esc = false;
+    return bytes => {
+      for (const b of bytes) {
+        if (b === 0xc0) { if (buf.length > 1 && (buf[0] & 0x0f) === 0) onFrame(Uint8Array.from(buf.slice(1))); buf = []; esc = false; }
+        else if (esc) { buf.push(b === 0xdc ? 0xc0 : b === 0xdd ? 0xdb : b); esc = false; }
+        else if (b === 0xdb) esc = true;
+        else if (buf.length < 400) buf.push(b);
+      }
+    };
+  };
+
   // ---------- one-shot APRS-IS session over WebSocket ----------
   // Send: login first; once the server answers the login, the packet goes out as its OWN frame (a packet in the login frame is
   // read as a login command and ignored). If the server never answers the login, the packet is sent anyway after 5 s.
@@ -132,6 +222,8 @@
     const res = { ok: false, verified: false, denied: false, logresp: '', server: '', lines: [], log: [], frames: 0, error: '' };
     let ws, done = false, opened = false; const timers = [];
     const login = `user ${call} pass ${pass} vers ${VERS}${filter ? ' filter ' + filter : ''}`;
+    // one line each: a line break would start another command in the logged-in session
+    if (/[\r\n]/.test(login) || (packet && /[\r\n]/.test(packet))) { res.error = 'Refused: a line break in the packet or login.'; resolve(res); return; }
     const finish = err => { if (done) return; done = true; timers.forEach(clearTimeout); if (err) res.error = err; res.ok = !res.error && !res.denied; try { ws && ws.close(); } catch (e) { /* ignore */ } resolve(res); };
     try { ws = new WebSocket(url); } catch (e) { return finish('Could not open ' + url + ': ' + e.message); }
     res.log.push('> ' + login.replace(/pass \S+/, 'pass ' + pass));
@@ -162,18 +254,20 @@
   });
 
   // ---------- settings ----------
-  const defaults = () => ({ call: '', server: CFG.servers[0] || '', tbl: '/', code: '-', comment: 'SHTF OS', compact: true, msgcap: true, listenSecs: 20, n: 1, loc: '', path: 'WIDE1-1,WIDE2-1', delay: 400 });
+  const defaults = () => ({ call: '', server: CFG.servers[0] || '', tbl: '/', code: '-', comment: 'SHTF OS', compact: true, msgcap: true, listenSecs: 20, n: 1, loc: '', path: 'WIDE1-1,WIDE2-1', delay: 400, kissBaud: 9600 });
   const cfg = () => { const c = Object.assign(defaults(), K.settings.aprs || {}); if (!Number.isFinite(c.n) || c.n < 1 || c.n > 999) c.n = 1; return c; };
   const store = patch => { K.settings.aprs = Object.assign(cfg(), patch); if (K.saveSettings) K.saveSettings(); };
   A.serverAllowed = u => { try { const x = new URL(u); if (!/^wss?:$/.test(x.protocol)) return false; return CFG.servers.includes(u) || CFG.net; } catch (e) { return false; } };
   A.allowedServers = () => ({ servers: CFG.servers.slice(), net: CFG.net });
 
   const SYMS = [['House', '/', '-'], ['Car', '/', '>'], ['Person', '/', '['], ['Boat', '/', 's'], ['Antenna / base', '/', 'r'], ['Weather station', '/', '_']];
-  const esc = s => '"' + String(s).replace(/"/g, '""') + '"';
+  // a CSV cell: always quoted, and a leading = + - @ tab or CR made inert so a spreadsheet does not run it as a formula
+  const esc = s => { let t = String(s == null ? '' : s); if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; return '"' + t.replace(/"/g, '""') + '"'; };
+  A.csvCell = esc;
   const hhmm = t => new Date(t).toISOString().slice(11, 19) + 'Z';
 
   K.registerApp({
-    id: 'aprs', name: 'APRS', icon: 'radio', single: true, desc: 'APRS-IS messages & position (needs internet)',
+    id: 'aprs', name: 'APRS', icon: 'radio', single: true, desc: 'APRS by radio (receive) or APRS-IS (needs internet)',
     open(args = {}) {
       const V = K.vaultFor(args);
       const win = K.openWindow({ title: 'APRS', icon: 'radio', appId: 'aprs', w: 760, h: 700, minW: 480 });
@@ -353,7 +447,7 @@
       async function saveInbox() {
         if (!inbox.length) return; if (!(await V.ensure())) return;
         const n = 'Logs/aprs-messages.csv'; let t = V.has(n) ? K.unutf8((await V.get(n)).bytes) : 'time_utc,from,to,id,message\n';
-        for (const m of inbox.slice().reverse()) t += [new Date(m.t).toISOString(), m.from, m.to, m.id, esc(m.ctl ? m.ctl + ' ' + m.ctlId : m.text)].join(',') + '\n';
+        for (const m of inbox.slice().reverse()) t += [new Date(m.t).toISOString(), esc(m.from), esc(m.to), esc(m.id), esc(m.ctl ? m.ctl + ' ' + m.ctlId : m.text)].join(',') + '\n';
         await V.put(n, K.utf8(t), 'text/csv'); K.ui.toast('Saved to ' + n, 'ok');
       }
       const inboxPane = h('div', null,
@@ -362,6 +456,78 @@
           h('label', { class: 'row', style: { gap: '4px' } }, 'Listen', listenI, 's'),
           h('label', { class: 'row', style: { gap: '4px' } }, 'Auto-poll', autoS),
           h('button', { class: 'btn', onclick: saveInbox }, 'Save inbox to vault')), nextL, inboxBox);
+
+      // ---------- RECEIVE (off the air: radio audio, a KISS TNC or a recording) ----------
+      let rx = null, rxCount = 0; const heard = [];
+      const heardBox = h('div'), levelL = h('span', { class: 'mono mut', style: { fontSize: '12px' } });
+      const stopRx = async () => { const r = rx; rx = null; levelL.textContent = ''; if (r) await r.stop(); };
+      function drawHeard() {
+        K.clear(heardBox);
+        if (!heard.length) { heardBox.append(h('div', { class: 'mut', style: { padding: '12px 2px' } }, 'Nothing heard yet.')); return; }
+        heardBox.append(h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['Time', 'From', 'Type', 'Details', ''].map(t => h('th', null, t)))),
+          h('tbody', null, ...heard.slice(0, 200).map(x => h('tr', { title: x.via + ': ' + x.p.raw }, h('td', { class: 'mono' }, hhmm(x.t)), h('td', null, x.p.from), h('td', null, x.p.kind), h('td', null, x.p.info),
+            h('td', null, x.p.kind === 'position' ? h('button', { class: 'btn', title: 'Use this position in Weather and Locator', onclick: () => { K.lastFix = { lat: x.p.lat, lon: x.p.lon, alt: x.p.alt ?? null, from: 'APRS ' + x.p.from, at: Date.now() }; K.ui.toast('Position set from ' + x.p.from, 'ok'); } }, 'Use position') : null))))));
+      }
+      function heardLine(line, via) {
+        const p = A.parse(line); if (!p) return;
+        rxCount++; heard.unshift({ t: Date.now(), via, p }); if (heard.length > 500) heard.pop();
+        if (p.kind === 'message' && p.addressee === myCall() && !inbox.some(x => x.from === p.from && x.text === p.text && x.id === p.id && x.ctl === p.ctl)) {
+          inbox.unshift({ t: Date.now(), from: p.from, to: p.addressee, text: p.text, id: p.id, ctl: p.ctl, ctlId: p.ctlId, raw: p.raw }); if (inbox.length > 500) inbox.pop();   // heard over the air: capped like the heard list
+          if (p.ctl === 'ack') sent.forEach(x => { if (x.id === p.ctlId && x.to === p.from.toUpperCase()) x.status = 'acked'; });
+          drawInbox(); drawSent(); K.ui.toast('APRS message from ' + p.from + ' (by radio)', 'ok');
+        }
+        drawHeard();
+      }
+      const onFrame = via => f => { const line = A.unax25(f); if (line) heardLine(line, via); };
+      async function listen() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return say('This browser cannot reach an audio input here.', 'bad');
+        await stopRx(); let stream;
+        // the browser's echo cancelling, noise suppression and gain control distort the tones, so all three are off
+        try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } }); } catch (e) { return say('Audio input: ' + e.message, 'bad'); }
+        const ac = new (window.AudioContext || window.webkitAudioContext)(), src = ac.createMediaStreamSource(stream), proc = ac.createScriptProcessor(4096, 1, 1), dm = A.demod(ac.sampleRate, onFrame('radio audio'));
+        let peak = 0;
+        proc.onaudioprocess = e => { const x = e.inputBuffer.getChannelData(0); dm(x); for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > peak) peak = Math.abs(x[i]); };
+        src.connect(proc); proc.connect(ac.destination);         // a processor node only runs when connected; it outputs silence
+        const meter = setInterval(() => { levelL.textContent = 'Input level: ' + (peak > 1e-4 ? Math.round(20 * Math.log10(peak)) + ' dBFS' : 'silent') + (peak > 0.98 ? ' (clipping: turn the radio or input volume down)' : ''); peak = 0; }, 500);
+        rx = { stop: async () => { clearInterval(meter); proc.onaudioprocess = null; src.disconnect(); proc.disconnect(); stream.getTracks().forEach(t => t.stop()); await ac.close(); } };
+        say(`Listening on the audio input (${ac.sampleRate} Hz). Tune the radio to the APRS frequency (144.800 MHz in Europe, Africa and the Middle East, 144.390 MHz in North America), keep the squelch low, and set the volume so the level stays below 0 dBFS.`, 'ok');
+      }
+      async function kissSerial() {
+        if (!('serial' in navigator)) return say('Use Chrome or Edge on desktop: Firefox and Safari have no Web Serial.', 'bad');
+        const baud = await K.ui.prompt('KISS TNC', 'Baud rate of the TNC’s serial port (often 9600, 57600 or 115200)', String(cfg().kissBaud)); if (!baud) return;
+        if (!(+baud > 0)) return say('Enter a baud rate such as 9600.', 'bad');
+        await stopRx(); let port;
+        try { port = await navigator.serial.requestPort(); await port.open({ baudRate: +baud }); } catch (e) { return say('Serial: ' + e.message, 'bad'); }
+        store({ kissBaud: +baud });
+        const feed = A.kiss(onFrame('KISS TNC')), reader = port.readable.getReader(); let alive = true;
+        rx = { stop: async () => { alive = false; try { await reader.cancel(); } catch (e) { /* already closed */ } try { reader.releaseLock(); await port.close(); } catch (e) { /* already closed */ } } };
+        (async () => { try { while (alive) { const { value, done } = await reader.read(); if (done) break; if (value) feed(value); } } catch (e) { if (alive) say('Serial: ' + e.message, 'bad'); } })();
+        say(`Reading KISS frames from the TNC at ${baud} baud. The TNC must be in KISS mode.`, 'ok');
+      }
+      async function decodeRecording() {
+        if (!(await V.ensure())) return;
+        const files = V.list().filter(f => /\.(wav|ogg|oga|opus|flac|mp3|m4a|webm)$/i.test(f.name));
+        const name = await K.ui.pick('Decode a recording from the vault', files.map(f => ({ label: f.name, sub: K.fmtSize(f.size), value: f.name }))); if (!name) return;
+        const AC = window.AudioContext || window.webkitAudioContext, ac = new AC(); let au;
+        try { au = await ac.decodeAudioData((await V.get(name)).bytes.slice().buffer); } catch (e) { return say('Cannot read that recording: ' + (e.message || e), 'bad'); } finally { ac.close(); }
+        const before = rxCount; A.demod(au.sampleRate, onFrame('recording ' + name))(au.getChannelData(0));
+        say(`${rxCount - before} packet${rxCount - before === 1 ? '' : 's'} decoded from ${name} (${au.duration.toFixed(1)} s).`, rxCount > before ? 'ok' : 'warn');
+      }
+      async function saveHeard() {
+        const fresh = heard.filter(x => !x.saved).reverse(); if (!fresh.length) return K.ui.toast('Nothing new to save.'); if (!(await V.ensure())) return;
+        const n = 'Logs/aprs-heard.csv'; let t = V.has(n) ? K.unutf8((await V.get(n)).bytes) : 'time_utc,via,packet\n';
+        for (const x of fresh) t += [new Date(x.t).toISOString(), esc(x.via), esc(x.p.raw)].join(',') + '\n';
+        await V.put(n, K.utf8(t), 'text/csv'); fresh.forEach(x => { x.saved = true; }); K.ui.toast('Saved to ' + n, 'ok');
+      }
+      const rxPane = h('div', null,
+        h('div', { class: 'mut', style: { fontSize: '12px', margin: '10px 0 6px' } }, 'Receive APRS off the air, with no internet: connect the radio’s speaker or data output to the computer’s audio input (a cable, or a USB sound card interface), or use a TNC in KISS mode on a serial port. Packets that pass the AX.25 check are listed; messages to your callsign also go to the Inbox. Receiving needs no licence.'),
+        h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px' } },
+          h('button', { class: 'btn pri', onclick: listen }, K.icon('speaker', 15), 'Listen (audio input)'),
+          h('button', { class: 'btn', onclick: kissSerial }, K.icon('plug', 15), 'KISS TNC (serial)…'),
+          h('button', { class: 'btn', onclick: decodeRecording }, 'Decode a recording…'),
+          h('button', { class: 'btn', onclick: async () => { await stopRx(); say('Stopped.'); } }, 'Stop'),
+          h('button', { class: 'btn', onclick: saveHeard }, 'Save to vault')),
+        levelL, heardBox);
 
       // ---------- DECODE ----------
       const decIn = h('textarea', { class: 'inp', rows: 5, spellcheck: false, placeholder: 'Paste APRS packets, one per line, e.g.\nM0ABC-7>APRS,WIDE1-1:=/5L!!<*e7> sTSHTF OS', style: { width: '100%', fontFamily: 'monospace', fontSize: '12px' } });
@@ -375,17 +541,17 @@
       const decPane = h('div', null, h('div', { class: 'mut', style: { fontSize: '12px', margin: '10px 0 6px' } }, 'Decode packets you copied from a radio, a TNC log or the APRS-IS feed. Positions (plain and compressed), messages, status, objects and basic weather are shown.'), decIn, h('div', { class: 'row', style: { margin: '6px 0' } }, h('button', { class: 'btn pri', onclick: decode }, 'Decode')), decOut);
 
       // ---------- layout ----------
-      const panes = { send: sendPane, inbox: inboxPane, dec: decPane }, tbtn = {};
-      const tabs = h('div', { class: 'row', style: { gap: '6px', margin: '8px 0 0' } }, ...[['send', 'Send'], ['inbox', 'Inbox / Poll'], ['dec', 'Decode']].map(([k, t]) => (tbtn[k] = h('button', { class: 'btn', onclick: () => { tab = k; showTab(); } }, t))));
+      const panes = { send: sendPane, inbox: inboxPane, rx: rxPane, dec: decPane }, tbtn = {};
+      const tabs = h('div', { class: 'row', style: { gap: '6px', margin: '8px 0 0' } }, ...[['send', 'Send'], ['inbox', 'Inbox / Poll'], ['rx', 'Receive (radio)'], ['dec', 'Decode']].map(([k, t]) => (tbtn[k] = h('button', { class: 'btn', onclick: () => { tab = k; showTab(); } }, t))));
       function showTab() { for (const k in panes) { panes[k].style.display = k === tab ? '' : 'none'; tbtn[k].classList.toggle('pri', k === tab); } }
       win.body.append(h('div', { class: 'locbody', style: { padding: '10px 14px', overflow: 'auto' } },
         h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px' } }, callI, passL),
         h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px', marginTop: '6px' } }, h('span', { class: 'mut' }, 'Server'), srvI, srvDL),
         h('label', { class: 'row', style: { gap: '6px', margin: '8px 0 2px', fontSize: '12px' } }, licence, 'I am a licensed radio amateur using my own callsign (needed to send)'),
-        status, tabs, sendPane, inboxPane, decPane, logBox,
+        status, tabs, sendPane, inboxPane, rxPane, decPane, logBox,
         h('div', { class: 'mut', style: { fontSize: '11px', marginTop: '12px' } }, 'APRS packets are public. Nothing connects until you press a button. Position beacons show your location to everyone. The passcode is calculated from your callsign and is not a secret.')));
-      win.cleanup(() => { clearInterval(autoTimer); stopAudio(); });
-      updPass(); showTab(); drawInbox(); updateAll();
+      win.cleanup(() => { clearInterval(autoTimer); stopAudio(); stopRx(); });
+      updPass(); showTab(); drawInbox(); drawHeard(); updateAll();
       return win;
     },
   });
