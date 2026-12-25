@@ -23,6 +23,7 @@
   ],
   "modules": [
     "kernel",
+    "lang-ru",
     "recovery",
     "vault",
     "wallpaper",
@@ -30,6 +31,7 @@
     "shell",
     "lib-msg",
     "lib-modem",
+    "lib-ctc",
     "qr",
     "apps/files",
     "apps/text",
@@ -51,6 +53,7 @@
     "apps/camera",
     "apps/weather",
     "apps/aprs",
+    "apps/morse",
     "apps/clock",
     "apps/auth",
     "apps/system",

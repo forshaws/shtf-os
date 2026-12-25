@@ -1,9 +1,68 @@
 // SHTF OS — © 2026 Scot D Forshaw. SPDX-License-Identifier: Apache-2.0
 'use strict';
 // Vault app: mount several vaults, create/open/unlock/save, list, add, open, hex, download,
-// history, copy between vaults, rename, delete, compact copy, drag-out.
+// history, copy between vaults, rename, delete, compact copy, drag-out, sign and check signatures.
 (() => {
   const K = SHTF, { h } = K, F = K.vaultFlows;
+
+  // ---------- signatures ("bulletins"): a detached <file>.shtfsig, signed with the Messenger identity ----------
+  // A notice about water, routes or a meeting point is only worth acting on if it really comes from the person it
+  // names. The signing key is the Ed25519 key of the Messenger identity, so a signature is checked against the
+  // Messenger contacts whose digits were compared in person, and nobody has to manage a second key.
+  //   SHTF-SIG-1 | file: <base name> | size: <bytes> | sha256: <hex> | signed: <ISO time> | by: <name> |
+  //   ed25519: <base64> | x25519: <base64> | sig: <base64>          one per line, in this order, LF line ends
+  // The signature (Ed25519) covers the first eight lines exactly as written, each ended by LF. x25519 is there so the
+  // digits shown are the same as the signer's digits in Messenger.
+  const SIG_EXT = '.shtfsig', MSG_ID = 'Messenger/identity.json', MSG_CONTACTS = 'Messenger/contacts.json';   // paths as in apps/messenger.js
+  const SIG_KEYS = ['file', 'size', 'sha256', 'signed', 'by', 'ed25519', 'x25519', 'sig'];
+  const jwkEd = (pk, sk) => ({ kty: 'OKP', crv: 'Ed25519', x: K.lib.msg.b64u(pk), ...(sk ? { d: K.lib.msg.b64u(sk) } : {}) });
+  const sig = {
+    async sign(bytes, name, me) {
+      const head = ['SHTF-SIG-1', 'file: ' + K.base(name), 'size: ' + bytes.length, 'sha256: ' + K.hex(await K.sha256(bytes)), 'signed: ' + new Date(K.time.now()).toISOString(),
+        'by: ' + me.name, 'ed25519: ' + K.b64(me.ed.pk), 'x25519: ' + K.b64(me.x.pk)].join('\n') + '\n';
+      const key = await crypto.subtle.importKey('jwk', jwkEd(me.ed.pk, me.ed.sk), { name: 'Ed25519' }, false, ['sign']);
+      return head + 'sig: ' + K.b64(new Uint8Array(await crypto.subtle.sign('Ed25519', key, K.utf8(head)))) + '\n';
+    },
+    // { ok, why } and, when the text could be read, the fields. ok means: this exact file, signed by this key.
+    async verify(bytes, text) {
+      const lines = String(text).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n'), f = {};
+      if (lines.length !== 9 || lines[0] !== 'SHTF-SIG-1') return { ok: false, why: 'This is not an SHTF signature, or it is damaged.' };
+      for (let i = 0; i < 8; i++) { const m = /^([a-z0-9]+): (.*)$/.exec(lines[i + 1]); if (!m || m[1] !== SIG_KEYS[i]) return { ok: false, why: 'The signature is damaged (line ' + (i + 2) + ').' }; f[m[1]] = m[2]; }
+      let edPk, xPk, s;
+      try { edPk = K.unb64(f.ed25519); xPk = K.unb64(f.x25519); s = K.unb64(f.sig); } catch (e) { return { ok: false, why: 'The signature is damaged.' }; }
+      if (edPk.length !== 32 || xPk.length !== 32 || s.length !== 64) return { ok: false, why: 'The signature is damaged.' };
+      const out = { name: f.file, by: f.by, signed: f.signed, edPk, xPk, fp: await K.lib.msg.fingerprint(edPk, xPk) };
+      const key = await crypto.subtle.importKey('jwk', jwkEd(edPk), { name: 'Ed25519' }, false, ['verify']);
+      if (!(await crypto.subtle.verify('Ed25519', key, s, K.utf8(lines.slice(0, 8).join('\n') + '\n')))) return { ...out, ok: false, why: 'The signature does not match its own text: it was changed or made with another key.' };
+      if (String(bytes.length) !== f.size || K.hex(await K.sha256(bytes)) !== f.sha256) return { ...out, ok: false, why: 'The file was changed after it was signed, or this signature is for another file.' };
+      return { ...out, ok: true };
+    },
+    // Trust comes from one vault only, the trust vault: the first vault unlocked in this session, or the one the user
+    // makes home (shell markHome). It is never taken from a flag inside a vault, so a mounted vault received from someone
+    // else cannot make itself trusted. While the trust vault is locked nothing is trusted; once it is unmounted nothing is
+    // trusted until the user makes a vault home again. Other vaults' Messenger files are reported as "elsewhere".
+    async keys() {
+      const tv = K.sigTrust && K.vaults.includes(K.sigTrust) && K.sigTrust.state === 'open' ? K.sigTrust : null, home = tv, out = { me: null, contacts: [], home, elsewhere: [] };
+      const read = async (x, into) => {
+        try {
+          if (into === out.contacts && x.has(MSG_ID)) { const j = JSON.parse(K.unutf8((await x.get(MSG_ID)).bytes)); out.me = { name: j.name, ed: { sk: K.unb64(j.ed.sk), pk: K.unb64(j.ed.pk) }, x: { pk: K.unb64(j.x.pk) } }; }
+          if (x.has(MSG_CONTACTS)) for (const c of JSON.parse(K.unutf8((await x.get(MSG_CONTACTS)).bytes)).contacts || []) into.push({ name: c.name, edPk: K.unb64(c.edPk), fp: c.fp, verified: !!c.verified, vault: x });
+        } catch (e) { /* a damaged Messenger file is skipped */ }
+      };
+      for (const x of K.vaults) if (x !== home && x.state === 'open') await read(x, out.elsewhere);
+      if (home) await read(home, out.contacts);
+      for (const x of K.vaults) if (x !== home && x.state === 'open') await read(x, out.elsewhere);
+      return out;
+    },
+  };
+  K.lib = Object.assign(K.lib || {}, { sig });
+  K.sigTrust = null; let sigTrustChosen = false;
+  K.on('vault', v => {
+    if (!sigTrustChosen && v && v.state === 'open' && K.vaults.includes(v)) { K.sigTrust = v; sigTrustChosen = true; }   // open and mounted
+    if (K.sigTrust && !K.vaults.includes(K.sigTrust)) K.sigTrust = null;   // unmounted: fail closed until a vault is made home
+  });
+  // untrusted names (contacts, signer) shown in a verdict: no control, line-separator or bidi characters, at most 60 characters
+  const plain = t => { const x = String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ').trim(); return x.length > 60 ? x.slice(0, 59) + '…' : x; };
 
   // Copy / move inside one vault. Folders are just name prefixes, so a folder is every file under "dir/".
   // dest may be an existing folder (or end in "/"), in which case the file keeps its base name.
@@ -94,6 +153,34 @@
               h('button', { class: 'btn sm', onclick: async () => { const f = await v.get(name, r.seq); await v.put(name, f.bytes, f.meta.mime); api.close(); K.ui.toast('Restored as newest version', 'ok'); } }, 'Restore')] : '')))));
         await K.ui.modal({ title: 'History — ' + name, width: 560, content: h('div', { style: { maxHeight: '50vh', overflow: 'auto' } }, tbl), api });
       }
+      async function signFile(v, name) {
+        const k = await sig.keys();
+        if (!k.me) return K.ui.alert('Signatures use the Messenger identity in your home vault, so your contacts can check them against the digits they already know. Open Messenger in your home vault and create your identity first.', 'No identity yet');
+        if (!(await K.ui.confirm(`Sign “${plain(K.base(name))}” as ${plain(k.me.name)} (identity in the vault “${plain(K.mount.label(k.home))}”)?\n\nThis writes “${plain(K.base(name))}${SIG_EXT}” beside it. Give both files together: anyone who has you as a Messenger contact can then check that the file comes from you and was not changed. Signing again replaces the signature.`, { title: 'Sign file', ok: 'Sign' }))) return;
+        await v.put(name + SIG_EXT, K.utf8(await sig.sign((await v.get(name)).bytes, name, k.me)), 'text/plain');
+        K.ui.toast('Signed. Save the vault to keep the signature.', 'ok');
+      }
+      async function checkSig(v, name) {
+        const target = name.endsWith(SIG_EXT) ? name.slice(0, -SIG_EXT.length) : name, sname = target + SIG_EXT;
+        if (!v.has(sname)) return K.ui.alert(`There is no signature “${plain(K.base(sname))}” beside this file.`, 'Check signature');
+        if (!v.has(target)) return K.ui.alert(`The file “${plain(K.base(target))}” that this signature is for is not in this folder. Put the signed file beside its signature, with the same name.`, 'Check signature');
+        const r = await sig.verify((await v.get(target)).bytes, K.unutf8((await v.get(sname)).bytes)), lines = [];
+        let cls = 'bad', title = 'Signature NOT valid';
+        if (r.ok) {
+          const k = await sig.keys(), c = k.contacts.find(x => K.lib.msg.eq(x.edPk, r.edPk)), mine = k.me && K.lib.msg.eq(k.me.ed.pk, r.edPk);
+          const other = !mine && !c && k.elsewhere.find(x => K.lib.msg.eq(x.edPk, r.edPk));
+          const tv = k.home ? ' Trusted contacts come from the vault “' + plain(K.mount.label(k.home)) + '”.' : '';
+          if (mine) { cls = 'ok'; title = 'Signed by you'; lines.push('This file was signed with your own Messenger identity and has not been changed since.' + tv); }
+          else if (c && c.verified) { cls = 'ok'; title = 'Signed by ' + plain(c.name); lines.push(`This file comes from your contact ${plain(c.name)}, whose digits you checked, and has not been changed since it was signed.` + tv); }
+          else if (c) { cls = 'warn'; title = 'Signed by ' + plain(c.name) + ' (digits not checked)'; lines.push(`The signing key is your contact ${plain(c.name)}'s, but you have not marked their digits as checked in Messenger, so you cannot be sure the key is really theirs.`); }
+          else { cls = 'warn'; title = 'Signed by a key you do not know'; lines.push(`The file has not been changed since it was signed, but the key is not one of your Messenger contacts. The name “${plain(r.by)}” in the signature is only a claim: anyone can make a key with any name. Do not act on it unless you can check these digits with the person.`); }
+          if (!k.home) lines.push('No vault is trusted for signatures at the moment: unlock the vault you unlocked first, or make your own vault the home vault (desktop menu), and check again.');
+          if (other) lines.push(`The vault “${plain(K.mount.label(other.vault))}” lists this key as “${plain(other.name)}”${other.verified ? ' with checked digits' : ''}. Only the contacts in the trusted vault${k.home ? ' “' + plain(K.mount.label(k.home)) + '”' : ''} count, because any vault can list any key.`);
+          if (r.name !== K.base(target)) { if (cls === 'ok') { cls = 'warn'; title += ' (renamed)'; } lines.push(`It was signed under the name “${plain(r.name)}”; this file is now called “${plain(K.base(target))}”. The name may be part of what was meant: check it.`); }
+        } else lines.push(r.why);
+        if (r.edPk) lines.push('', 'Signed: ' + plain(r.signed) + ' (by the signer\'s clock)', 'Name in the signature: ' + plain(r.by), 'Digits: ' + r.fp);
+        await K.ui.modal({ title, content: h('div', { class: cls, style: { whiteSpace: 'pre-wrap' } }, lines.join('\n')) });
+      }
       async function verify(v) {
         const t = Date.now(); K.ui.toast('Verifying every record…');
         const r = await v.verify();
@@ -104,7 +191,7 @@
           h('div', { class: 'mono warn', style: { wordBreak: 'break-all' } }, K.grp(r.head.slice(0, 32)))) });
       }
       async function compact(v) {
-        const before = v.toBlob().size, r = await v.compact();
+        const before = (await v.fileBlob()).size, r = await v.compact();
         const ok = await K.ui.confirm(`Create a compact copy of “${v.label()}”?\n\nKeeps only the newest version of each file: ${r.dropped} older record(s) dropped, ${K.fmtSize(before)} → ${K.fmtSize(r.blob.size)}. Same passphrase. The original stays untouched and keeps its full history. The copy has a NEW head fingerprint (${K.grp(r.head.slice(0, 16))}…).`, { title: 'Compact copy', ok: 'Download copy' });
         if (ok) K.download(v.label() + '-compact.shtfvault', r.blob);
       }
@@ -184,6 +271,8 @@
           act('Open', 'open', () => K.openFile(sel, v)), act('Open with…', 'plug', () => K.openWith(sel, v), { title: 'Choose an app, and optionally always use it for this file type' }),
           ...(sel && K.ext(sel) === 'bas' ? [act('Run', 'play', () => K.launch('run', { name: sel, vault: v }))] : []), act('Hex', 'hex', () => K.launch('hex', { name: sel, vault: v })),
           act('Download', 'download', async () => { const f = await v.get(sel); K.download(K.base(sel), f.bytes, f.meta.mime); }),
+          act('Sign', 'key', () => signFile(v, sel), { off: !sel || sel.endsWith(SIG_EXT), title: 'Sign with your Messenger identity, so others can check who it is from' }),
+          act('Check signature', 'check', () => checkSig(v, sel), { off: !sel || !(sel.endsWith(SIG_EXT) || files.some(f => f.name === sel + SIG_EXT)), title: 'Check the .shtfsig signature of this file' }),
           act('History', 'history', () => showHistory(v, sel)), act('Copy to…', 'copy', () => copyTo(v, sel), { title: 'Copy to another mounted vault' }),
           act('Move…', 'folder', () => moveFlow(v, sel, true), { title: 'Move into a folder in this vault' }), act('Copy…', 'copy', () => moveFlow(v, sel, false), { title: 'Make a copy in a folder in this vault' }),
           act('Rename', 'text', async () => { const n = await K.ui.prompt('Rename', 'New name (use / for folders)', sel); if (n && n !== sel) await v.rename(sel, n); }),

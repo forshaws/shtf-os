@@ -14,4 +14,6 @@ Optional network services used by the bundle:
   Open-Meteo subscription or a different weather host (build with --weather-host / --geo-host).
 - Network time is read from public time APIs listed in config.json.
 
-The bundle itself contains no third-party code.
+The bundle itself contains no third-party code. It does contain third-party data: the Chinese telegraph code tables in
+src/lib-ctc.js are taken from the Unicode Han Database (Unihan), Copyright 2001-2026 Unicode, Inc., under the Unicode
+License V3 (SPDX: Unicode-3.0). The full licence text is in that file and stays in every built bundle.

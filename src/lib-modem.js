@@ -1,5 +1,5 @@
 // SHTF OS — © 2026 Scot D Forshaw. SPDX-License-Identifier: Apache-2.0
-// SHTF radio modem protocol (v1): framing, messages, frequency and duty-cycle rules, airtime.
+// SHTF radio modem protocol (v1): framing, messages, frequency and duty-cycle rules, airtime. Also the RNode firmware protocol.
 // The Messenger talks to a USB LoRa board (the "modem") with this. The board only sends and receives packets;
 // all cryptography stays in SHTF OS. Runs inside SHTF OS (as SHTF.lib.modem) and in Node for the test vectors.
 // Must match test/modem/shtf_modem.py and tools/heltec-modem/src/modem_core.cpp byte for byte.
@@ -124,10 +124,10 @@
     if (c.duty < 1 || c.duty > 1000) return bad(ERR.RANGE, 'duty cycle must be 0.1 to 100 percent');
     return { ok: true, cfg: Object.assign({}, c, { duty: Math.min(c.duty, band.cap), noDuty: !!c.noDuty }), band };
   }
-  // Time on air in milliseconds (Semtech formula, explicit header, CRC on, 8 preamble symbols unless set).
+  // Time on air in milliseconds (Semtech formula, explicit header, CRC on, 8 preamble symbols unless set). c.ldro, when given, sets low data rate optimisation.
   function airtimeMs(c, len) {
     const bw = BW_KHZ[c.bw] * 1000, tsym = Math.pow(2, c.sf) / bw * 1000;
-    const de = (c.sf >= 11 && BW_KHZ[c.bw] <= 125) ? 1 : 0, cr = c.cr - 4;
+    const de = c.ldro !== undefined ? c.ldro : (c.sf >= 11 && BW_KHZ[c.bw] <= 125) ? 1 : 0, cr = c.cr - 4;
     const n = 8 + Math.max(Math.ceil((8 * len - 4 * c.sf + 28 + 16) / (4 * (c.sf - 2 * de))) * (cr + 4), 0);
     return (c.preamble + 4.25 + n) * tsym;
   }
@@ -149,8 +149,72 @@
   const regionOf = caps => (caps & CAP.REGION_US) ? 'us' : 'eu';
   const presetsFor = region => region === 'us' ? PRESETS_US : PRESETS;
 
+  // ---- RNode firmware (github.com/markqvist/RNode_Firmware), the radio firmware used by Reticulum. Same KISS byte stuffing as above,
+  // but one command byte per frame, no sequence number and no CRC. Byte layout and order follow Reticulum's RNodeInterface.py.
+  // The RNode applies any frequency and power it is sent, so checkConfig above is the only band and power check on this path.
+  const RN = {
+    CMD: { DATA: 0x00, FREQUENCY: 0x01, BANDWIDTH: 0x02, TXPOWER: 0x03, SF: 0x04, CR: 0x05, RADIO_STATE: 0x06, DETECT: 0x08, LEAVE: 0x0A, ST_ALOCK: 0x0B, LT_ALOCK: 0x0C,
+      STAT_CHTM: 0x25, BOARD: 0x47, PLATFORM: 0x48, MCU: 0x49, FW_VERSION: 0x50, ERROR: 0x90 },
+    DETECT_REQ: 0x73, DETECT_RESP: 0x46,
+    MTU: 508,             // firmware MTU: a packet over 254 bytes goes out as two LoRa packets
+    MIN_FW: [1, 52],      // the oldest firmware Reticulum accepts; it has the airtime locks used below
+    PLATFORMS: { 0x70: 'nRF52', 0x80: 'ESP32', 0x90: 'AVR' },
+    BOARDS: { 0x33: 'LilyGO T-Beam', 0x3A: 'Heltec WiFi LoRa 32 V3', 0x3B: 'LilyGO T-Deck', 0x3C: 'Heltec T114', 0x3D: 'LilyGO T-Beam Supreme', 0x3F: 'Heltec WiFi LoRa 32 V4', 0x42: 'LilyGO T3-S3', 0x44: 'LilyGO T-Echo', 0x51: 'RAK4631' },
+    ERRORS: { 1: 'the radio did not start', 2: 'sending failed', 3: 'settings memory locked', 4: 'send queue full', 5: 'out of memory', 6: 'the radio chip timed out' },
+  };
+  function rnFrame(cmd, data) {
+    const out = [END, cmd];
+    for (const x of data || []) { if (x === END) out.push(ESC, ESC_END); else if (x === ESC) out.push(ESC, ESC_ESC); else out.push(x); }
+    out.push(END);
+    return Uint8Array.from(out);
+  }
+  // Same bytes as RNodeInterface.detect(): detect request, then firmware version, platform and MCU queries.
+  const rnDetect = () => Uint8Array.of(END, RN.CMD.DETECT, RN.DETECT_REQ, END, RN.CMD.FW_VERSION, 0, END, RN.CMD.PLATFORM, 0, END, RN.CMD.MCU, 0, END);
+  // The settings, in RNodeInterface.initRadio() order. The RNode answers each with the value it now holds, under the same command byte.
+  // Short-term lock off: the per-packet rest kept by SHTF OS is stricter than any 15 s average. Long-term lock (one hour, the
+  // period the 868 MHz duty rule is measured over) at the band's cap, in hundredths of a percent, so the RNode itself holds packets back
+  // if the host ever sends too much. The radio is switched on last, as the firmware will not start it before the four radio values are set.
+  function rnSetup(c) {
+    return [[RN.CMD.FREQUENCY, w32(c.freqKHz * 1000)], [RN.CMD.BANDWIDTH, w32(BW_KHZ[c.bw] * 1000)], [RN.CMD.TXPOWER, [c.power]], [RN.CMD.SF, [c.sf]], [RN.CMD.CR, [c.cr]],
+      [RN.CMD.ST_ALOCK, w16(0)], [RN.CMD.LT_ALOCK, w16(c.duty * 10)], [RN.CMD.RADIO_STATE, [1]]].map(([cmd, data]) => ({ cmd, data: Uint8Array.from(data) }));
+  }
+  // Is the RNode's answer the value that was sent? Frequency within 100 Hz and the rest exact, as RNodeInterface.validateRadioState() checks.
+  // The airtime locks come back through a float in the firmware, so one unit either way is accepted.
+  function rnEchoOk(step, data) {
+    if (data.length !== step.data.length) return false;
+    if (step.cmd === RN.CMD.FREQUENCY) return Math.abs(u32(data, 0) - u32(step.data, 0)) <= 100;
+    if (step.cmd === RN.CMD.ST_ALOCK || step.cmd === RN.CMD.LT_ALOCK) return Math.abs(u16(data, 0) - u16(step.data, 0)) <= 1;
+    return data.every((x, i) => x === step.data[i]);
+  }
+  class RnParser {   // push(bytes) -> [{cmd, data}]; frames longer than the firmware MTU are dropped and counted
+    constructor() { this.buf = null; this.esc = false; this.bad = 0; }
+    push(bytes) {
+      const out = [];
+      for (const x of bytes) {
+        if (x === END) { if (this.buf && this.buf.length) out.push({ cmd: this.buf[0], data: Uint8Array.from(this.buf.slice(1)) }); this.buf = []; this.esc = false; continue; }
+        if (!this.buf) continue;   // bytes before the first FEND
+        let v = x;
+        if (this.esc) { this.esc = false; if (x === ESC_END) v = END; else if (x === ESC_ESC) v = ESC; else { this.buf = null; this.bad++; continue; } }
+        else if (x === ESC) { this.esc = true; continue; }
+        if (this.buf.length > RN.MTU) { this.buf = null; this.bad++; continue; }
+        this.buf.push(v);
+      }
+      return out;
+    }
+  }
+  const rnLongtermPct = d => d.length >= 4 ? u16(d, 2) / 100 : null;   // STAT_CHTM: the RNode's own airtime over the last hour, percent
+  // Preamble the firmware picks: 24 ms, at least 18 symbols. Its 30 kbit/s "fast" shortcut never applies inside checkConfig's limits (SF7 at 500 kHz is 21.9 kbit/s).
+  const rnPreamble = c => Math.max(18, Math.ceil(24 / (Math.pow(2, c.sf) / BW_KHZ[c.bw])));
+  // Time on air of one host packet: one header byte per LoRa packet, split in two above 254 bytes. The firmware switches low data rate
+  // optimisation on only when a whole symbol lasts over 16 ms (SF12 at 125 kHz, SF11 and SF12 at 62.5 kHz), not at SF11 125 kHz.
+  function rnAirtimeMs(c, len) {
+    const cc = Object.assign({}, c, { preamble: rnPreamble(c), ldro: Math.floor(Math.pow(2, c.sf) / BW_KHZ[c.bw]) > 16 ? 1 : 0 });
+    return len <= 254 ? airtimeMs(cc, len + 1) : airtimeMs(cc, 255) + airtimeMs(cc, len - 254 + 1);
+  }
+
   const api = { PROTO, MAX_PAYLOAD, MAX_RADIO_FRAME, C, R, ERR, REFUSED, CAP, BOARDS, BW_KHZ, BANDS, BANDS_EU, BANDS_US, RESERVED_SYNC, PRESETS, PRESETS_US, regionOf, presetsFor, MAX_POWER_DBM, ModemError, hex, unhex, crc16, encode, Parser,
-    hello, readHelloAck, cfgBytes, readCfg, txBytes, readTxDone, readRefused, readStatus, readRx, readTest, readError, bandOf, checkConfig, airtimeMs, restMs };
+    hello, readHelloAck, cfgBytes, readCfg, txBytes, readTxDone, readRefused, readStatus, readRx, readTest, readError, bandOf, checkConfig, airtimeMs, restMs ,
+    RN, rnFrame, rnDetect, rnSetup, rnEchoOk, RnParser, rnLongtermPct, rnPreamble, rnAirtimeMs };
 
   if (typeof SHTF !== 'undefined') { SHTF.lib = SHTF.lib || {}; SHTF.lib.modem = api; }
   if (typeof module === 'object' && module.exports) module.exports = api;

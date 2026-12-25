@@ -5,11 +5,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const rd = p => fs.readFileSync(path.join(root, p), 'utf8').replace(/\r\n/g, '\n');
 const TEST = process.argv.includes('--test');
+const PACK = process.argv.includes('--pack');   // one gzip stream for css + modules, 7-bit text encoding
 const cfg = JSON.parse(rd('config.json'));
 const sha = s => crypto.createHash('sha256').update(s, 'utf8').digest();
 
@@ -93,6 +95,31 @@ const manifest = JSON.stringify({
 const sig = crypto.sign(null, Buffer.from(manifest, 'utf8'), priv).toString('base64');
 const fingerprint = sha(manifest).toString('hex');
 
+// ---- packed variant: css + modules in one gzip stream, written as 7-bit text ----
+// 7 bits per character; the three values that cannot appear raw inside a script element
+// (NUL, CR, '<') are sent as one character in U+0100..U+0282 together with the next 7 bits.
+const ESC = [0, 13, 60];
+function to7(buf) {
+  const g = [];
+  let acc = 0, bits = 0;
+  for (const b of buf) { acc = (acc << 8) | b; bits += 8; while (bits >= 7) { bits -= 7; g.push((acc >> bits) & 127); } acc &= (1 << bits) - 1; }
+  if (bits) g.push((acc << (7 - bits)) & 127);
+  let out = '';
+  for (let i = 0; i < g.length; i++) {
+    const e = ESC.indexOf(g[i]);
+    if (e < 0) out += String.fromCharCode(g[i]);
+    else if (i + 1 < g.length) out += String.fromCharCode(256 + e * 128 + g[++i]);
+    else out += String.fromCharCode(256 + 384 + e);
+  }
+  return out;
+}
+function packScript() {
+  const parts = [['css', css], ...order.map(m => [m, mods[m]])];
+  const gz = zlib.gzipSync(Buffer.from(parts.map(p => p[1]).join(''), 'utf8'), { level: 9, memLevel: 9 });
+  const len = JSON.stringify(parts.map(([id, t]) => [id, t.length]));   // UTF-16 lengths, as boot.js slices them
+  return `<script type="text/plain" id="pack" data-n="${gz.length}" data-len='${len}'>${to7(gz)}</script>`;
+}
+
 // ---- assemble ----
 const html =
 `<!DOCTYPE html>
@@ -103,16 +130,16 @@ const html =
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>${cfg.name}</title>
 <!-- ${cfg.name} ${cfg.version}  ${cfg.copyright}. ${cfg.license}. Written by ${cfg.author}. -->
-<style id="css">${css}</style></head>
+<style id="css">${PACK ? '' : css}</style></head>
 <body><div id="boot"></div><div id="os" hidden></div><div id="printroot"></div>
 <script type="application/json" id="manifest">${manifest}</script>
 <script type="text/plain" id="manifest-sig">${sig}</script>
-${order.map(m => `<script type="text/plain" data-mod="${m}">${mods[m]}</script>`).join('\n')}
+${PACK ? packScript() : order.map(m => `<script type="text/plain" data-mod="${m}">${mods[m]}</script>`).join('\n')}
 <script id="bootjs">${boot}</script>
 </body></html>
 `;
 fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
-const out = path.join(root, TEST ? 'dist/shtf-os.test.html' : NET ? 'dist/shtf-os-net.html' : 'dist/shtf-os.html');
+const out = path.join(root, 'dist/shtf-os' + (NET && !TEST ? '-net' : '') + (PACK ? '-packed' : '') + (TEST ? '.test' : '') + '.html');
 fs.writeFileSync(out, html);
 const fileHash = crypto.createHash('sha256').update(html).digest('hex');
 if (!TEST) fs.appendFileSync(path.join(root, 'dist/shtf-os.sha256'),

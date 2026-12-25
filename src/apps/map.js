@@ -21,14 +21,16 @@
     dest(p, brg, d) { const dd = d / R, t = rad(brg), p1 = rad(p.lat), l1 = rad(p.lon); const p2 = Math.asin(Math.sin(p1) * Math.cos(dd) + Math.cos(p1) * Math.sin(dd) * Math.cos(t)); const l2 = l1 + Math.atan2(Math.sin(t) * Math.sin(dd) * Math.cos(p1), Math.cos(dd) - Math.sin(p1) * Math.sin(p2)); return { lat: deg(p2), lon: ((deg(l2) + 540) % 360) - 180 }; },
   };
   // text -> {lat,lon}: "54.28, -0.4" | "54.28 N 0.4 W" | "N54 16.8 W0 24.2" | "54 16 48 N 0 24 W" | "IO94hm"
+  //                    | grid references: "38T MK 58590 47971" (MGRS) | "38T 458590 4447971" (UTM) | "X 4449842 Y 8458679" (SK-42)
   function parseCoord(t) {
     t = String(t == null ? '' : t).trim(); if (!t) throw new Error('Enter a position');
     if (/^[A-Ra-r]{2}\d{2}([A-Xa-x]{2}(\d{2}([A-Xa-x]{2})?)?)?$/.test(t)) { const m = L.fromLoc(t); return { lat: m.lat, lon: m.lon }; }
+    const g = L.parseGrid(t); if (g) return g;
     const s = t.replace(/[°'"′″,;]/g, ' ');
     if (!/[NSEW]/i.test(s)) {
       const n = s.trim().split(/\s+/).map(Number);
       if (n.length === 2 && n.every(Number.isFinite) && okLL(n[0], n[1])) return { lat: n[0], lon: n[1] };
-      throw new Error('Use “54.28, -0.40”, “54 16.8 N 0 24.2 W” or a locator such as IO94hm');
+      throw new Error('Use “54.28, -0.40”, “54 16.8 N 0 24.2 W”, a locator such as IO94hm or a grid reference (MGRS, UTM, SK-42 X Y)');
     }
     const parts = s.match(/[NSEW]\s*\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){0,2}|\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){0,2}\s*[NSEW]/gi) || [];
     if (parts.length !== 2) throw new Error('Could not read that position');
@@ -43,6 +45,7 @@
   }
   const fmtLL = (p, mode) => {
     if (mode === 'loc') return L.toLoc(p.lat, p.lon, 3);
+    if (mode === 'mgrs') return L.toMGRS(p.lat, p.lon) || L.toLoc(p.lat, p.lon, 3);
     if (mode === 'dm') { const f = (v, pos, neg, w) => { const tm = Math.round(Math.abs(v) * 60000), d = Math.floor(tm / 60000), m = (tm % 60000) / 1000; return String(d).padStart(w, '0') + '°' + m.toFixed(3).padStart(6, '0') + '′' + (v >= 0 ? pos : neg); }; return f(p.lat, 'N', 'S', 2) + ' ' + f(p.lon, 'E', 'W', 3); }
     return p.lat.toFixed(6) + ', ' + p.lon.toFixed(6);
   };
@@ -119,7 +122,7 @@
   function cleanChart(j, name) {
     const c = newChart(name); if (!j || typeof j !== 'object') return c;
     if (j.view && okLL(j.view.lat, j.view.lon) && j.view.mpp > 0.01 && j.view.mpp < 5000) c.view = { lat: j.view.lat, lon: j.view.lon, mpp: j.view.mpp };
-    if (UNITS[j.units]) c.units = j.units; if (['dd', 'dm', 'loc'].includes(j.fmt)) c.fmt = j.fmt; c.labels = j.labels !== false; c.grid = j.grid !== false; c.spacing = [5, 10, 25, 50, 100].includes(j.spacing) ? j.spacing : 10;
+    if (UNITS[j.units]) c.units = j.units; if (['dd', 'dm', 'loc', 'mgrs'].includes(j.fmt)) c.fmt = j.fmt; c.labels = j.labels !== false; c.grid = j.grid !== false; c.spacing = [5, 10, 25, 50, 100].includes(j.spacing) ? j.spacing : 10;
     c.wps = (Array.isArray(j.wps) ? j.wps : []).slice(0, MAXW).map(cleanWp).filter(Boolean);
     c.routes = (Array.isArray(j.routes) ? j.routes : []).slice(0, MAXR).map(r => ({ id: String(r && r.id || uid()).slice(0, 20), name: String(r && r.name || 'Route').slice(0, 80), pts: cleanPts(r && r.pts, 5000) })).filter(r => r.pts.length);
     c.tracks = (Array.isArray(j.tracks) ? j.tracks : []).slice(0, MAXT).map(t => ({ id: String(t && t.id || uid()).replace(/[^a-z0-9]/gi, '').slice(0, 20) || uid(), name: String(t && t.name || 'Track').slice(0, 80), t0: num(t && t.t0), pts: [] }));
@@ -149,7 +152,7 @@
       const cursorEl = h('span', { class: 'mono', style: { cursor: 'pointer' }, title: 'Click to change the coordinate format' });
       const myEl = h('span', { class: 'mono' }), scaleEl = h('span', null);
       status.append(cursorEl, myEl, h('span', { class: 'sp' }), scaleEl);
-      cursorEl.addEventListener('click', () => { const o = ['dd', 'dm', 'loc'], f = fmtOverride || (C && C.fmt) || 'dd'; fmtOverride = o[(o.indexOf(f) + 1) % 3]; if (C) { C.fmt = fmtOverride; fmtOverride = null; touch(); } hud(); drawInfo(); });
+      cursorEl.addEventListener('click', () => { const o = ['dd', 'dm', 'loc', 'mgrs'], f = fmtOverride || (C && C.fmt) || 'dd'; fmtOverride = o[(o.indexOf(f) + 1) % o.length]; if (C) { C.fmt = fmtOverride; fmtOverride = null; touch(); } hud(); drawInfo(); });
       win.body.append(h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } }, toolbar, info, h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } }, stage, side), status));
 
       // ---------------- persistence
@@ -348,7 +351,7 @@
         C.tracks.push(rec); recOn = true; touch(); rebuild(); drawToolbar();
       }
       async function setMyPos() {
-        const t = await K.ui.prompt('Set my position', 'Where are you? (e.g. 54.28, -0.40 or IO94hm)', my ? fmtLL(my, 'dd') : ''); if (!t) return;
+        const t = await K.ui.prompt('Set my position', 'Where are you? (e.g. 54.28, -0.40, IO94hm or 38T MK 58590 47971)', my ? fmtLL(my, 'dd') : ''); if (!t) return;
         try { my = parseCoord(t); myAcc = 0; myManual = true; setView(my.lat, my.lon); hud(); drawInfo(); draw(); } catch (e) { K.ui.toast(e.message, 'warn'); }
       }
 
@@ -486,19 +489,19 @@
         await K.ui.modal({ title: 'Distance, bearing and projection', width: 480, buttons: [{ label: 'Close', value: true, primary: true }], content: h('div', null, lab('From / position A', a), h('b', null, 'Distance and bearing to…'), lab('Position B (leave blank to skip)', b), out1, h('div', { style: { borderTop: '1px solid var(--bd)', marginTop: '10px', paddingTop: '8px' } }, h('b', null, 'Project a position from A'), h('div', { class: 'row', style: { margin: '6px 0' } }, brg, dist, du), out2, add), h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '8px' } }, 'Bearings are true (not magnetic). Great-circle distances on a spherical Earth: good to about 0.5%.')) });
       }
       async function goTo() {
-        const t = await K.ui.prompt('Go to position', 'Position (54.28, -0.40 · 54 16.8 N 0 24.2 W · IO94hm)', cursor ? fmtLL(cursor, 'dd') : ''); if (!t) return;
+        const t = await K.ui.prompt('Go to position', 'Position (54.28, -0.40 · 54 16.8 N 0 24.2 W · IO94hm · 38T MK 58590 47971)', cursor ? fmtLL(cursor, 'dd') : ''); if (!t) return;
         try { const p = parseCoord(t); setView(p.lat, p.lon, Math.min(C.view.mpp, 20)); } catch (e) { K.ui.toast(e.message, 'warn'); }
       }
       async function moreMenu() {
         const on = b => b ? '✓ ' : '';
         const v = await K.ui.pick('Map options', [
           { label: 'Distance, bearing and projection…', value: 'tools' }, { label: 'Set my position by hand…', value: 'mypos' }, { label: 'Zoom to everything', value: 'fit' },
-          { label: 'Units: ' + { km: 'kilometres', mi: 'miles', nm: 'nautical miles' }[C.units] + ' (change)', value: 'units' }, { label: 'Coordinates: ' + { dd: 'decimal', dm: 'degrees-minutes', loc: 'locator' }[C.fmt] + ' (change)', value: 'fmt' },
+          { label: 'Units: ' + { km: 'kilometres', mi: 'miles', nm: 'nautical miles' }[C.units] + ' (change)', value: 'units' }, { label: 'Coordinates: ' + { dd: 'decimal', dm: 'degrees-minutes', loc: 'locator', mgrs: 'MGRS' }[C.fmt] + ' (change)', value: 'fmt' },
           { label: on(C.labels) + 'Waypoint labels', value: 'labels' }, { label: on(C.grid) + 'Grid lines', value: 'grid' }, { label: 'Breadcrumb spacing: every ' + C.spacing + ' m (change)', value: 'spacing' },
           { label: 'New map…', value: 'new' }, { label: 'Rename this map…', value: 'rename' }, { label: 'Delete this map…', value: 'del' }]);
         if (!v) return;
         if (v === 'tools') toolsDialog(); else if (v === 'mypos') setMyPos(); else if (v === 'fit') fitPts([...C.wps, ...C.routes.flatMap(r => r.pts.map(pt2)), ...C.tracks.flatMap(t => t.pts.filter((_, i) => i % 10 === 0).map(pt2)), ...C.tiles.flatMap(t => [{ lat: t.n, lon: t.w }, { lat: t.s, lon: t.e }])]);
-        else if (v === 'units') { C.units = { km: 'mi', mi: 'nm', nm: 'km' }[C.units]; touch(); rebuild(); } else if (v === 'fmt') { C.fmt = { dd: 'dm', dm: 'loc', loc: 'dd' }[C.fmt]; touch(); rebuild(); }
+        else if (v === 'units') { C.units = { km: 'mi', mi: 'nm', nm: 'km' }[C.units]; touch(); rebuild(); } else if (v === 'fmt') { C.fmt = { dd: 'dm', dm: 'loc', loc: 'mgrs', mgrs: 'dd' }[C.fmt]; touch(); rebuild(); }
         else if (v === 'labels') { C.labels = !C.labels; touch(); draw(); } else if (v === 'grid') { C.grid = !C.grid; touch(); draw(); }
         else if (v === 'spacing') { C.spacing = { 5: 10, 10: 25, 25: 50, 50: 100, 100: 5 }[C.spacing]; touch(); drawToolbar(); }
         else if (v === 'new') newMap(); else if (v === 'rename') renameMap(); else if (v === 'del') delMap();

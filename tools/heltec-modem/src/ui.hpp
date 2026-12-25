@@ -10,7 +10,7 @@
 namespace shtf {
 
 static const int PIN_VEXT = 36, PIN_OLED_SDA = 17, PIN_OLED_SCL = 18, PIN_OLED_RST = 21;
-enum Screen { S_HOME, S_RADIO, S_DUTY, S_ACTIVITY, S_HELP1, S_HELP2, S_HELP3, S_ABOUT, S_COUNT };
+enum Screen { S_HOME, S_RADIO, S_DUTY, S_ACTIVITY, S_RELAY, S_HELP1, S_HELP2, S_HELP3, S_ABOUT, S_COUNT };
 
 class Ui {
  public:
@@ -23,12 +23,13 @@ class Ui {
   }
   void next(uint32_t now) { if (!on_) { wake(now); return; } screen_ = (screen_ + 1) % S_COUNT; wake(now); }
   void wake(uint32_t now) { lastTouch_ = now; if (!on_) { d_.setPowerSave(0); on_ = true; } dirty_ = true; }
-  // Hold PRG: the action for the screen being shown. Returns true if the host test event should be sent.
+  // Hold PRG: the action for the screen being shown. Returns true if an action ran (the LED then blinks).
   bool hold(uint32_t now, Modem& m) {
     if (!on_) { wake(now); return false; }
     wake(now);
     if (screen_ == S_HOME) { note_ = 1; noteAt_ = now; m.buttonTest(); return true; }
     if (screen_ == S_ACTIVITY) { note_ = 2; noteAt_ = now; m.clearCounters(); return true; }
+    if (screen_ == S_RELAY) { m.setRelay(!m.relayOn()); note_ = m.relayOn() ? 4 : 5; noteAt_ = now; return true; }
     note_ = 3; noteAt_ = now; return false;
   }
   void activity(uint32_t now) { if (!on_) wake(now); dirty_ = true; }
@@ -42,6 +43,8 @@ class Ui {
     if (noteAt_ && (uint32_t)(now - noteAt_) < 2500) {
       if (note_ == 1) banner("TEST SENT", "to the Messenger,", "not over the air");
       else if (note_ == 2) banner("CLEARED", "counters are", "back to zero");
+      else if (note_ == 4) banner("RELAY ON", "repeats packets when", "no Messenger linked");
+      else if (note_ == 5) banner("RELAY OFF", "plain modem again,", "kept after restart");
       else banner("NO ACTION", "on this screen.", "Press for next.");
       d_.sendBuffer(); return;
     }
@@ -50,6 +53,7 @@ class Ui {
       case S_RADIO: radioScreen(m); break;
       case S_DUTY: dutyScreen(m); break;
       case S_ACTIVITY: activityScreen(now, m); break;
+      case S_RELAY: relayScreen(now, m); break;
       case S_HELP1: page("HELP 1/3  Buttons", "PRG short: next page", "PRG hold: the action", "  named at the bottom", "RST: restart board"); break;
       case S_HELP2: page("HELP 2/3  Connect", "In Chrome, SHTF OS:", "Messenger > Radio >", "Connect radio; pick", "usbserial. Same both."); break;
 #ifdef SHTF_REGION_US
@@ -76,7 +80,7 @@ class Ui {
   void page(const char* t, const char* a, const char* b, const char* c, const char* e) { title(t); line(0, a); line(1, b); line(2, c); line(3, e); }
   void banner(const char* a, const char* b, const char* c) { d_.setFont(u8g2_font_logisoso20_tr); d_.drawStr(8, 26, a); d_.setFont(u8g2_font_6x10_tf); d_.drawStr(8, 42, b); d_.drawStr(8, 54, c); }
   void footer() {
-    const char* h = screen_ == S_HOME ? "next | hold:test" : screen_ == S_ACTIVITY ? "next | hold:clear" : "next page";
+    const char* h = screen_ == S_HOME ? "next | hold:test" : screen_ == S_ACTIVITY ? "next | hold:clear" : screen_ == S_RELAY ? "next | hold:on/off" : "next page";
     d_.drawHLine(0, 53, 128); d_.drawStr(0, 63, h);
     char b[8]; snprintf(b, sizeof b, "%u/%u", screen_ + 1, (unsigned)S_COUNT); d_.drawStr(128 - 6 * (int)strlen(b), 63, b);
   }
@@ -89,6 +93,7 @@ class Ui {
     if (!m.configured()) line(2, "Connect in Messenger");
     else if (m.config().noDuty) line(2, "DUTY LIMIT OFF (test)");
     else if (w) { snprintf(b, sizeof b, "Resting %lus (duty)", (unsigned long)((w + 999) / 1000)); line(2, b); }
+    else if (m.relayOn() && !m.hostLinked(now)) line(2, "RELAY: repeating");
     else line(2, m.rxOn() ? "Ready: listening" : "Ready: receive off");
     snprintf(b, sizeof b, "sent %lu  heard %lu", (unsigned long)m.txCount(), (unsigned long)m.rxCount()); line(3, b);
   }
@@ -119,6 +124,14 @@ class Ui {
     if (m.haveTx()) { snprintf(b, sizeof b, "TX %uB %lus ago", m.lastTxLen(), (unsigned long)((now - m.lastTxAt()) / 1000)); line(0, b); } else line(0, "TX: nothing sent yet");
     if (m.haveRx()) { snprintf(b, sizeof b, "RX %uB %lus ago", m.lastRxLen(), (unsigned long)((now - m.lastRxAt()) / 1000)); line(1, b); snprintf(b, sizeof b, "RSSI %d  SNR %d dB", (int)m.lastRssi(), (int)m.lastSnr()); line(2, b); } else line(1, "RX: nothing heard yet");
     snprintf(b, sizeof b, "tx%lu rx%lu bad%lu", (unsigned long)m.txCount(), (unsigned long)m.rxCount(), (unsigned long)m.damaged()); line(3, b);
+  }
+  void relayScreen(uint32_t now, const Modem& m) {
+    char b[32]; title(m.relayOn() ? "Relay: ON" : "Relay: OFF");
+    if (!m.relayOn()) { line(0, "Repeats every packet"); line(1, "once, when no Messen-"); line(2, "ger is linked. For a"); line(3, "board on high ground."); return; }
+    line(0, m.hostLinked(now) ? "Paused: Messenger on" : m.configured() ? "Repeating packets" : "Radio not set up");
+    snprintf(b, sizeof b, "relayed %lu", (unsigned long)m.relayed()); line(1, b);
+    snprintf(b, sizeof b, "skipped %lu", (unsigned long)m.relaySkipped()); line(2, b);
+    snprintf(b, sizeof b, "heard %lu", (unsigned long)m.rxCount()); line(3, b);
   }
   void about() {
     char b[32]; title("About");

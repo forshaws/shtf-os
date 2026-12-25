@@ -2,7 +2,10 @@
 // SHTF radio modem for the Heltec WiFi LoRa 32 V3. A dumb, duty-cycle-limited LoRa packet pipe controlled over USB serial.
 // It never sees keys or plain text: SHTF OS seals every message before it reaches this board.
 // Hold the PRG button for about 1.5 seconds to send a TEST event to the host (nothing goes over the air).
+// Relay screen, hold PRG: relay on or off. The choice and the last radio settings a host chose are kept in flash, so a
+// relay on a hill starts relaying on its own after a power cut.
 #include <Arduino.h>
+#include <Preferences.h>
 #include <RadioLib.h>
 #include "modem_core.hpp"
 #include "ui.hpp"
@@ -11,9 +14,9 @@
 static const int PIN_NSS = 8, PIN_SCK = 9, PIN_MOSI = 10, PIN_MISO = 11, PIN_RST = 12, PIN_BUSY = 13, PIN_DIO1 = 14;
 static const int PIN_BUTTON = 0, PIN_LED = 35;
 #ifdef SHTF_REGION_US   // the 902-928 MHz (North America) build: pio run -e heltec_v3_us
-static const uint16_t CAPS = 1 /*button test*/ | 4 /*duty cycle enforced*/ | 8 /*host may switch the rest off (testing)*/ | shtf::CAP_REGION_US;
+static const uint16_t CAPS = 1 /*button test*/ | 4 /*duty cycle enforced*/ | 8 /*host may switch the rest off (testing)*/ | shtf::CAP_REGION_US | shtf::CAP_RELAY;
 #else
-static const uint16_t CAPS = 1 /*button test*/ | 4 /*duty cycle enforced*/ | 8 /*host may switch the rest off (testing)*/;
+static const uint16_t CAPS = 1 /*button test*/ | 4 /*duty cycle enforced*/ | 8 /*host may switch the rest off (testing)*/ | shtf::CAP_RELAY;
 #endif
 
 static SX1262 lora = new Module(PIN_NSS, PIN_DIO1, PIN_RST, PIN_BUSY);
@@ -58,12 +61,23 @@ static SerialSink sink;
 static shtf::Modem modem(radio, sink, CAPS);
 static shtf::Ui ui;
 static uint32_t pressedAt = 0; static bool firedThisPress = false;
+static Preferences prefs;
+static shtf::Config savedCfg;   // what is in flash, so it is written only when it changes (flash wears out)
+static bool sameCfg(const shtf::Config& a, const shtf::Config& b) {
+  return a.freqKHz == b.freqKHz && a.bw == b.bw && a.sf == b.sf && a.cr == b.cr && a.power == b.power && a.sync == b.sync && a.preamble == b.preamble && a.duty == b.duty;
+}
 
 void setup() {
   pinMode(PIN_LED, OUTPUT); pinMode(PIN_BUTTON, INPUT_PULLUP);
   Serial.begin(115200);
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_NSS);
   ui.begin();
+  prefs.begin("shtf-modem", false);
+  const bool us = (CAPS & shtf::CAP_REGION_US) != 0;
+  savedCfg = shtf::standardConfig(us);
+  if (prefs.getBytesLength("cfg") == sizeof savedCfg) prefs.getBytes("cfg", &savedCfg, sizeof savedCfg);
+  if (shtf::checkConfig(savedCfg, us)) savedCfg = shtf::standardConfig(us);   // settings saved by the other band's image
+  if (prefs.getBool("relay", false)) { modem.setRelay(true); modem.configureLocal(savedCfg); }
   blink(300);
 }
 void loop() {
@@ -73,11 +87,19 @@ void loop() {
   modem.poll(now);
   if (digitalRead(PIN_BUTTON) == LOW) {
     if (!pressedAt) { pressedAt = now ? now : 1; firedThisPress = false; }
-    else if (!firedThisPress && now - pressedAt >= 1500) { firedThisPress = true; if (ui.hold(now, modem)) blink(400); }
+    else if (!firedThisPress && now - pressedAt >= 1500) {
+      firedThisPress = true; bool was = modem.relayOn();
+      if (ui.hold(now, modem)) blink(400);
+      if (modem.relayOn() != was) {
+        prefs.putBool("relay", modem.relayOn());
+        if (modem.relayOn() && !modem.configured()) modem.configureLocal(savedCfg);
+      }
+    }
   } else {
     if (pressedAt && !firedThisPress && now - pressedAt >= 40) ui.next(now);   // short press
     pressedAt = 0;
   }
+  if (modem.configured() && !sameCfg(modem.config(), savedCfg)) { savedCfg = modem.config(); savedCfg.noDuty = false; prefs.putBytes("cfg", &savedCfg, sizeof savedCfg); }
   if (modem.txCount() != txBefore || modem.rxCount() != rxBefore) ui.activity(now);
   ui.update(now, modem, "");
   if (ledUntil && (int32_t)(now - ledUntil) >= 0) { digitalWrite(PIN_LED, LOW); ledUntil = 0; }

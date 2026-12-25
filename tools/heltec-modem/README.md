@@ -22,14 +22,15 @@ PlatformIO downloads the ESP32 tools and the RadioLib library on the first build
 
 ## The board's screen
 
-The OLED shows what the modem is doing. The board has one usable button, PRG (RST only restarts it). A short press shows the next screen. Holding PRG for 1.5 seconds runs the action named at the bottom of the screen: **hold:test** on Home sends the test message to the Messenger, **hold:clear** on Activity resets the counters. The bottom line also shows the page number. The screen sleeps after a minute and wakes on a press or any radio activity.
+The OLED shows what the modem is doing. The board has one usable button, PRG (RST only restarts it). A short press shows the next screen. Holding PRG for 1.5 seconds runs the action named at the bottom of the screen: **hold:test** on Home sends the test message to the Messenger, **hold:clear** on Activity resets the counters, **hold:on/off** on Relay switches relay mode. The bottom line also shows the page number. The screen sleeps after a minute and wakes on a press or any radio activity.
 
 1. Home: link to the Messenger, frequency and spreading factor, ready or resting (with a bar for the duty-cycle rest), packets sent and heard
 2. Radio settings in use, with the air time of a message
 3. Duty cycle: the limit, the rest after a message, a bar for the rest still to run, and a warning if the override is on
 4. Activity: last packet sent and heard, signal strength (RSSI, SNR), totals, damaged packets
-5. Three help pages: buttons, how to connect, the radio rules
-6. About: firmware version, board, licence
+5. Relay: on or off, and packets relayed and skipped (see `docs/RADIO_MODEM.md`, "Hilltop relay")
+6. Three help pages: buttons, how to connect, the radio rules
+7. About: firmware version, board, licence
 
 The Messenger polls the board every 5 seconds, so "linked to Messenger" appears a few seconds after you connect.
 
@@ -62,7 +63,7 @@ Status: the settings and the code are tested against the protocol rules on a PC.
 ## Tests on a PC
 
 ```
-python3 tools/heltec-modem/test/test_core.py     # firmware core against the reference protocol (needs g++)
+python3 tools/heltec-modem/test/test_core.py     # firmware core against the reference protocol, and relay mode (needs g++)
 ```
 
 ## Files

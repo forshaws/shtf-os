@@ -177,6 +177,34 @@ LIM SPJC -12.02 -77.11 Lima`;
     return null;
   };
 
+  // ---- barometer: an outlook with no internet, from readings of any barometer typed in over a few hours
+  // Sea level: p0 = p * (1 - 0.0065 h / (T + 0.0065 h + 273.15)) ^ -5.257, h in metres, T the air temperature (deg C).
+  W.toSeaLevel = (p, altM, tC) => p * Math.pow(1 - 0.0065 * altM / (tC + 0.0065 * altM + 273.15), -5.257);
+  W.BARO_UNITS = { hPa: 1, mmHg: 1.333224, inHg: 33.86389 };   // to hPa
+  // Change over 3 hours (hPa) from the newest reading and the one closest to 3 hours before it (1 to 4 hours back),
+  // scaled to 3 hours, in the Met Office's words: steady below 0.1, slowly 0.1-1.5, plain 1.6-3.5, quickly 3.6-6.0,
+  // very rapidly above 6.0. trend is the Zambretti class: rising or falling from 1.6 hPa in 3 hours.
+  W.tendency = rs => {
+    if (rs.length < 2) return null;
+    const last = rs[rs.length - 1], hrs = r => (last.t - r.t) / 3.6e6; let best = null;
+    for (const r of rs) if (hrs(r) >= 1 && hrs(r) <= 4 && (!best || Math.abs(hrs(r) - 3) < Math.abs(hrs(best) - 3))) best = r;
+    if (!best) return null;
+    const c = Math.round((last.p - best.p) * 3 / hrs(best) * 10) / 10, a = Math.abs(c), dir = c > 0 ? 'rising' : 'falling';
+    return { change3h: c, hours: hrs(best), words: a < 0.1 ? 'steady' : a <= 1.5 ? dir + ' slowly' : a <= 3.5 ? dir : a <= 6 ? dir + ' quickly' : dir + ' very rapidly', trend: a < 1.6 ? 'steady' : dir };
+  };
+  // Zambretti (Negretti & Zambra, 1915) in its linear form: Z from sea-level pressure for each trend, then a table of
+  // 32 outlooks for about the next 12 hours. The disc's wind-direction and season corrections are not applied.
+  const ZTEXT = ['Settled fine', 'Fine weather', 'Fine, becoming less settled', 'Fairly fine, showery later', 'Showery, becoming more unsettled', 'Unsettled, rain later',
+    'Rain at times, worse later', 'Rain at times, becoming very unsettled', 'Very unsettled, rain', 'Settled fine', 'Fine weather', 'Fine, possibly showers', 'Fairly fine, showers likely',
+    'Showery, bright intervals', 'Changeable, some rain', 'Unsettled, rain at times', 'Rain at frequent intervals', 'Very unsettled, rain', 'Stormy, much rain', 'Settled fine',
+    'Fine weather', 'Becoming fine', 'Fairly fine, improving', 'Fairly fine, possibly showers early', 'Showery early, improving', 'Changeable, mending', 'Rather unsettled, clearing later',
+    'Unsettled, probably improving', 'Unsettled, short fine intervals', 'Very unsettled, finer at times', 'Stormy, possibly improving', 'Stormy, much rain'];
+  W.zambretti = (pSea, trend) => {
+    const [a, b, lo, hi, plo, phi] = trend === 'falling' ? [127, 0.12, 1, 9, 985, 1050] : trend === 'rising' ? [185, 0.16, 20, 32, 947, 1030] : [144, 0.13, 10, 19, 960, 1033];
+    const z = Math.min(hi, Math.max(lo, Math.round(a - b * pSea)));
+    return { z, text: ZTEXT[z - 1], outside: pSea < plo || pSea > phi };
+  };
+
   async function getJSON(url) {
     const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 12000);
     try {
@@ -224,7 +252,7 @@ LIM SPJC -12.02 -77.11 Lima`;
   }
 
   K.registerApp({
-    id: 'weather', name: 'Weather', icon: 'cloud', single: true, desc: 'Forecast (needs internet)',
+    id: 'weather', name: 'Weather', icon: 'cloud', single: true, desc: 'Forecast (needs internet), barometer outlook (offline)',
     open(args = {}) {
       const V = K.vaultFor(args);
       const win = K.openWindow({ title: 'Weather', icon: 'cloud', appId: 'weather', w: 700, h: 640, minW: 420 });
@@ -330,6 +358,58 @@ LIM SPJC -12.02 -77.11 Lima`;
           h('div', { class: 'mut', style: { fontSize: '12px', marginTop: '8px' } }, 'Default provider: Open-Meteo (free, no account or key). Place names, airport codes and lat,lon work; airport codes and coordinates resolve offline, only the forecast itself needs internet. Prefix a word with “city:” to force a city search (for example city:man).')));
       }
 
+      // ---------------------------------------------------------------- barometer (offline)
+      const BARO = 'Logs/pressure.csv', baroBox = h('div');
+      async function readings() {
+        if (V.state !== 'open' || !V.has(BARO)) return [];
+        return K.unutf8((await V.get(BARO)).bytes).split('\n').slice(1).map(l => l.split(',')).filter(x => x.length >= 6 && isFinite(+x[5]) && !isNaN(Date.parse(x[0])))
+          .map(x => ({ t: Date.parse(x[0]), p: +x[5], asRead: x[1] + ' ' + x[2] })).sort((x, y) => x.t - y.t);
+      }
+      async function drawBaro() {
+        const c = cfg(), b = Object.assign({ unit: 'hPa', sea: false, alt: '', temp: '' }, c.baro);
+        const pIn = h('input', { class: 'inp mono', type: 'number', step: 'any', placeholder: 'Reading', style: { width: '110px' } });
+        const unit = h('select', { class: 'inp', style: { width: 'auto' } }, Object.keys(W.BARO_UNITS).map(u => h('option', { value: u, selected: u === b.unit }, u)));
+        const kind = h('select', { class: 'inp', style: { width: 'auto' } }, h('option', { value: 'station', selected: !b.sea }, 'as read (not adjusted)'), h('option', { value: 'sea', selected: b.sea }, 'already set to sea level'));
+        const alt = h('input', { class: 'inp mono', type: 'number', step: 'any', placeholder: 'Altitude m', value: b.alt, style: { width: '110px' } });
+        const temp = h('input', { class: 'inp mono', type: 'number', step: 'any', placeholder: 'Air °C (15)', value: b.temp, style: { width: '100px' } });
+        const altRow = h('span', { class: 'row', style: { gap: '6px' } }, alt, temp, h('button', { class: 'btn', title: 'Altitude from the Locator app', onclick: () => { const f = K.lastFix; if (f && f.alt != null) alt.value = Math.round(f.alt); else K.ui.toast('The Locator has no altitude yet. Type it, for example from a map.', 'warn'); } }, 'From Locator'));
+        const showAlt = () => { altRow.style.display = kind.value === 'station' ? '' : 'none'; };
+        kind.onchange = showAlt; showAlt();
+        const msg = h('div', { style: { margin: '6px 0' } }), list = h('div', { class: 'mut', style: { fontSize: '12px' } });
+        async function add() {
+          const v = +pIn.value, u = unit.value, sea = kind.value === 'sea', A = +alt.value, T = temp.value === '' ? 15 : +temp.value;
+          const hpa = v * W.BARO_UNITS[u];
+          if (!(hpa > 500 && hpa < 1100)) return K.clear(msg).append(h('span', { class: 'bad' }, 'That reading is not a plausible air pressure in ' + u + '.'));
+          if (!sea && (alt.value === '' || !(A > -500 && A < 6000))) return K.clear(msg).append(h('span', { class: 'bad' }, 'Enter the altitude where the barometer is, in metres, so the reading can be turned into sea-level pressure.'));
+          if (!(T > -60 && T < 60)) return K.clear(msg).append(h('span', { class: 'bad' }, 'Enter the air temperature in °C, or leave it empty for 15 °C.'));
+          if (!(await V.ensure())) return;
+          const p0 = sea ? hpa : W.toSeaLevel(hpa, A, T);
+          let t = V.has(BARO) ? K.unutf8((await V.get(BARO)).bytes) : 'time_utc,reading,unit,adjusted,altitude_m,sea_level_hpa\n';
+          t += [new Date(K.time.now()).toISOString(), v, u, sea ? 'sea' : 'station', sea ? '' : A, p0.toFixed(1)].join(',') + '\n';
+          await V.put(BARO, K.utf8(t), 'text/csv');
+          store({ baro: { unit: u, sea, alt: alt.value, temp: temp.value } }); drawBaro();
+        }
+        const rs = await readings(), tn = W.tendency(rs), last = rs[rs.length - 1];
+        if (!last && V.state !== 'open') msg.append(h('span', { class: 'mut' }, 'Readings are kept in the vault. Unlock it, or add a reading, to see the trend.'));
+        else if (!last) msg.append(h('span', { class: 'mut' }, 'No readings yet. Read the barometer now, then again every hour or so: the trend over 3 hours is what tells you most.'));
+        else {
+          msg.append(h('div', null, h('b', null, 'Sea-level pressure ' + last.p.toFixed(1) + ' hPa'), ', ' + new Date(last.t).toLocaleString()));
+          if (!tn) msg.append(h('div', { class: 'mut' }, 'Trend and outlook need a reading from 1 to 4 hours before the newest one.'));
+          else {
+            const z = W.zambretti(last.p, tn.trend);
+            msg.append(...[h('div', null, `Last 3 hours: ${tn.change3h > 0 ? '+' : ''}${tn.change3h.toFixed(1)} hPa, ${tn.words}` + (Math.abs(tn.hours - 3) > 0.25 ? ` (from ${tn.hours.toFixed(1)} hours of readings)` : '')),
+              h('div', { style: { fontSize: '16px', margin: '4px 0' } }, 'Outlook, next 12 hours: ', h('b', null, z.text)),
+              tn.change3h <= -3.6 ? h('div', { class: 'bad' }, 'A fall this fast usually comes before strong wind and rain within hours.') : null,
+              z.outside ? h('div', { class: 'warn' }, 'This pressure is outside the range the method was made for, so the outlook is less reliable.') : null].filter(Boolean));   // append() would print a null as the text "null"
+          }
+          list.append('Recent: ' + rs.slice(-6).reverse().map(r => new Date(r.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' ' + r.p.toFixed(1)).join(' · ') + ` (hPa at sea level; all readings in ${BARO})`);
+        }
+        K.clear(baroBox).append(h('h4', null, 'Barometer (no internet)'),
+          h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '6px' } }, pIn, unit, kind, altRow, h('button', { class: 'btn pri', onclick: add }, 'Add reading')),
+          msg, list,
+          h('div', { class: 'mut', style: { fontSize: '11px', marginTop: '6px' } }, 'The outlook is the Zambretti method (1915): a rough guide for the next 12 hours, best in temperate mid-latitudes. It ignores wind direction and season. The trend words follow the Met Office scale.'));
+      }
+
       const fromBrowser = () => {
         if (!navigator.geolocation) return K.ui.toast('Geolocation is not available here', 'bad');
         K.clear(status).append('Asking the browser for your position…');
@@ -344,9 +424,9 @@ LIM SPJC -12.02 -77.11 Lima`;
         h('div', { class: 'row', style: { flexWrap: 'wrap' } }, q, h('button', { class: 'btn pri', onclick: go }, 'Get weather'),
           h('button', { class: 'btn', onclick: fromBrowser, title: 'Browser location' }, K.icon('pin', 15), 'My location'),
           h('button', { class: 'btn', onclick: fromLocator, title: 'Latest position from the Locator app (GPS or typed)' }, 'From Locator')),
-        status, cands, chips, out, settingsBox,
+        status, cands, chips, out, settingsBox, baroBox,
         h('div', { class: 'mut', style: { fontSize: '11px', marginTop: '10px' } }, 'Weather data by Open-Meteo.com (CC BY 4.0). Free API: non-commercial use only.')));
-      drawChips(); drawSettings(); note();
+      drawChips(); drawSettings(); note(); drawBaro();
       if (cfg().last) q.value = cfg().last.name;
       K.clear(out).append(h('div', { class: 'mut', style: { padding: '14px 2px' } }, 'Type a place and press Get weather. The last place you used is remembered in your vault settings.'));
       return win;

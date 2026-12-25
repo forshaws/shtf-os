@@ -11,7 +11,7 @@ SHTF OS is a small, signed, self-contained "operating system" that runs in a web
 - Opens from a single file, with no installation and no server.
 - Checks its own code at start-up against a signature (Ed25519) and refuses to run if anything has been altered.
 - Keeps your files in an **encrypted vault** (AES-256-GCM, key derived from your passphrase with PBKDF2-SHA256, 600,000 rounds). The vault is a single file you can copy, back up or store anywhere.
-- Includes first-party apps: Vault, Text, Writer, Mail, Hex, Terminal, Images, Player, BASIC, Locator, Map, Camera, Archive, Calendar, Contacts, Checklist, Weather, APRS, Messenger, Clock, Authenticator and System, plus Host on the SHTF OS USB image.
+- Includes first-party apps: Vault, Text, Writer, Mail, Hex, Terminal, Images, Player, BASIC, Locator, Map, Camera, Archive, Calendar, Contacts, Checklist, Weather, APRS, Morse, Messenger, Clock, Authenticator and System, plus Host on the SHTF OS USB image.
 - Makes no network connections unless you ask it to (time sync, weather, APRS, a WebSocket/serial terminal, or a Messenger direct link).
 - Sends encrypted messages (Messenger) by code, by a direct browser-to-browser link, or over a LoRa radio board on licence-exempt 868 MHz.
 
@@ -52,7 +52,8 @@ The taskbar runs along the bottom of the screen (see the picture in section 1).
 - **Launcher** (the grid button at the left of the taskbar, or **Ctrl/Cmd+K**): lists every app by category and the main actions. Type to filter. It also searches the file names in every open vault, and the text inside text files (done in memory only; nothing is stored). Locked vaults are listed as not searched. The pin button on an app row adds or removes it from the taskbar.
 - **Taskbar**: pinned apps first, then any other app while it is running. A dot shows apps that are running. Right-click an app to pin, unpin or move it, or drag a pinned app to a new place. **Reset dock to default** is in Quick settings. Default pins: Vault, Text, Tools, BASIC, Weather, Locator, Clock, Authenticator, System, Calendar.
 - **Vault chip** (right of the taskbar): shows the active vault and whether it is locked or unlocked. Its menu lists the open vaults and marks the **home** vault.
-- **Theme button** and **Quick settings** (sliders icon): theme, wallpaper, auto-lock time, and auto-save.
+- **Theme button** and **Quick settings** (sliders icon): theme, language, wallpaper, auto-lock time, and auto-save.
+- **Language** (Quick settings, under Appearance): English or Russian (Русский). The choice is kept with the desktop settings in the home vault, so the start and unlock screens stay in English until that vault is open. The shell changes at once; windows that are already open change when you open them again. A few status lines that apps update while they run stay in English.
 - **Clock** at the far right.
 
 Launcher actions: Create a new vault…, Open a vault file…, Save all unsaved vaults, Lock all vaults, Change vault passphrase / keys…, Create recovery key…, Sync time from network, Toggle dark / light theme, Restart (wipe memory).
@@ -103,7 +104,7 @@ If you forgot the passphrase, use a recovery key (section 5.6).
 | Compact | Make a copy that keeps only the newest version of each file |
 | Lock | Lock the vault and clear its key from memory |
 
-With a file selected, the buttons above the list act on it: Open, Open with…, Hex, Download, History, **Copy to…** (another mounted vault), **Move…** and **Copy…** (a folder in this vault), Rename and Delete.
+With a file selected, the buttons above the list act on it: Open, Open with…, Hex, Download, **Sign** and **Check signature** (5.13), History, **Copy to…** (another mounted vault), **Move…** and **Copy…** (a folder in this vault), Rename and Delete.
 
 The status bar shows the file name, number of files, whether there are unsaved changes, and the **head** of the hash chain. Write down the head value after each important save: if an old copy of the vault is ever swapped in, the head will not match.
 
@@ -114,6 +115,11 @@ The status bar shows the file name, number of files, whether there are unsaved c
 - **Auto-lock** locks all vaults after inactivity. Choose Never, 5, 15 or 60 minutes in Quick settings. The default is 15 minutes. Mouse clicks and key presses reset the timer.
 - **Lock when the tab is hidden** (Quick settings, off by default) locks all vaults if the tab stays hidden for 30 seconds.
 - These settings are stored inside the vault itself (`System/settings.json`).
+- **Repair data:** every save made while the vault is unlocked adds about 10 % to the file: error-correcting data (Reed-Solomon) for every 512-byte sector, the size of a disk sector. When a vault is opened, sectors that were lost or changed are rebuilt before anything is read. Sectors are dealt into groups of at most 200, and each group can lose up to one twelfth of its sectors (at least 2). Neighbouring sectors go to different groups, so one run of bad sectors about one twelfth of the file long is also repairable (for example 119 sectors in a row on a 700 KB vault). After a repair the app says how many sectors were rebuilt, and **Save** writes a new file instead of overwriting the damaged one: save it to good media.
+  - A disk with bad sectors often cannot be copied normally: the copy stops with a read error. Copy the vault with a tool that fills unreadable sectors with zeros and carries on, such as GNU `ddrescue` (`ddrescue -d -r3 /dev/fd0 vault.img`, or the file itself on a mounted disk), then open the copy.
+  - The repair data is computed from the encrypted bytes only, so it reveals nothing the file does not already show, and a rebuilt file still passes every hash-chain and decryption check before it opens.
+  - A vault saved while locked has no repair data until the next save while unlocked. Older builds of SHTF OS open a vault with repair data normally (they see it as a deleted file `.shtf-repair-data`), but their **Verify** reports it as one record that fails authentication; that report is harmless.
+  - Without a browser, `tools/shtfvault-check.py VAULT --repair OUT` rebuilds the sectors too (see `tools/shtfvault-check.md`).
 
 ### 5.6 Recovery keys
 
@@ -148,6 +154,31 @@ Click a column heading (Name, Size, Modified) or the **Type** button to sort; cl
 ### 5.11 Moving and copying files into folders
 
 Folders are part of a file's name, so a folder exists as long as a file is inside it. Select a file and press **Move…** or **Copy…**, then choose a folder from the list, the top level, or **New folder…** (use `/` for nested folders such as `Reports/2026`). A copy into the same folder is named `name copy.ext`. If the destination already exists you are asked before it is replaced; the old version stays in the vault history. In the **Folders** view you can also drag a file onto a folder to move it, or hold Alt to copy.
+
+### 5.12 Damaged vault files
+
+A changed or missing byte anywhere in a vault file (a bad floppy sector, a failing USB stick, a copy that stopped part way) breaks the hash chain, and the vault is not opened as it is. Instead SHTF OS offers **Open a recovered copy…**:
+
+1. Enter the passphrase or use a recovery key, as for a normal unlock.
+2. Every record that still passes its authentication check is kept, in its original order. Where a record's length is damaged, the rest of the file is searched for the next record that passes.
+3. A report lists what was lost: records with damaged contents by file name, unreadable records by number and byte range. A lost record may have held a newer version of a file (you then see the older one) or a deletion (the file is back); the report says so.
+4. The copy is a new, unsaved vault named `<name>-recovered`. It has no link to the damaged file, so **Save** asks where to write it and can never overwrite the original. Write down its new chain head.
+
+Keep the damaged file until you have checked the recovered copy. Damage that the repair data can fix (5.5) is rebuilt when the vault is opened and never reaches this point. A damaged header that the repair data cannot rebuild cannot be recovered, because it holds the key-derivation salt; use a backup copy.
+
+### 5.13 Signing files (notices and packs)
+
+In a crisis a false notice about water, routes or meeting points does real harm. A signed file shows who it comes from and that nobody has changed it since.
+
+- **Sign:** select any file (a notice, a checklist, a `.tar.gz` pack) and press **Sign**. It writes `<name>.shtfsig` beside the file. The signature uses your Messenger identity, so create one in Messenger first. Give the file and its `.shtfsig` together, by USB stick, mail, Messenger or any other way.
+- **Check signature:** put the file and its `.shtfsig` in the same folder of a vault, select either one and press **Check signature**. The answer is one of:
+  - **Signed by you**, or **Signed by** a contact whose digits you checked in Messenger: the file comes from them and was not changed.
+  - **Signed by** a contact whose digits you have **not** checked: the key is in your contacts, but you cannot be sure it is theirs until you compare digits.
+  - **Signed by a key you do not know:** the file was not changed since it was signed, but anyone can make a key with any name. The name in the signature is only a claim.
+  - **NOT valid:** the file or the signature was changed, or the signature is for another file. Do not act on it.
+- The signature covers the file's exact bytes, its name, the time on the signer's clock and the signer's name. A renamed file still checks, and the name it was signed under is shown. Line endings in the `.shtfsig` itself may change (for example by mail); line endings in the signed file may not.
+- The `.shtfsig` is a short text file: Ed25519 (the same key Messenger uses to sign your identity code) over the file's SHA-256. Its format is described at the top of `src/apps/files.js`, so it can be checked with other tools.
+- A signature proves who signed, not that what they wrote is true. It cannot be taken back: if your vault (and so your identity) is lost or stolen, tell your contacts so they stop trusting that key.
 
 
 ## 6. The apps
@@ -230,9 +261,17 @@ Programs can be numbered (`10 PRINT "HI"`) or unnumbered with labels (`start:` .
 
 Converts between Maidenhead grid locators, GPS coordinates and grid references. It can use the device's GPS if the browser allows it. Its last result is also available to the Weather app.
 
+For a position it shows latitude/longitude, Maidenhead locators, the UK OS grid, and:
+
+- **UTM** and **MGRS** (WGS84), the grids used by rescue services, military maps and many GPS receivers. They cover 80°S to 84°N.
+- **SK-42**: the position on the Pulkovo 1942 datum and its 6° Gauss-Krüger grid (X, and Y with the zone number in front), as printed on Soviet and Russian topographic maps. The datum shift is the EPSG transformation for Armenia, Azerbaijan, Georgia, Belarus and Kazakhstan, with a stated accuracy of 4.5 m, which is finer than the drawing accuracy of a 1:50 000 sheet.
+- **Map sheet**: the Soviet sheet names at 1:100 000, 1:50 000 and 1:200 000 (for example K-38-138, K-38-138-А, K-38-XXXIII for Yerevan), so you can find the right paper sheet. Covered from 0° to 60°N.
+
+Type into **Grid reference** to set the position from an MGRS reference (`38T MK 58590 47971`), a UTM reference (`38T 458590 4447971`) or SK-42 grid coordinates read off a Soviet map (`X 4449842 Y 8458679`). **Distance to…** accepts the same references. A typed MGRS reference is placed at the centre of its square.
+
 ### 6.10 Weather
 
-Shows current conditions, the next 24 hours and a 7-day forecast. **This app needs the internet.** Weather, APRS and Clock sync are the only features that talk to external servers.
+Shows current conditions, the next 24 hours and a 7-day forecast. **The forecast needs the internet**; the barometer section below does not. Weather, APRS and Clock sync are the only features that talk to external servers.
 
 - **Location**: type a city, an airport code (IATA or ICAO; about 110 are built in and work offline), `lat,lon`, or a Maidenhead locator. Prefix with `city:` to force a city search.
 - Buttons: **Get weather**, **My location** (browser location) and **From Locator**. Nothing is requested until you press **Get weather**.
@@ -240,19 +279,28 @@ Shows current conditions, the next 24 hours and a 7-day forecast. **This app nee
 - **Settings**: forecast host and place-search host, units (metric, UK, imperial, knots) and auto-refresh (manual, 15, 30 or 60 minutes). Units default from your time zone.
 - Default provider is Open-Meteo, which needs no key. Coordinates are rounded to 0.01 degrees before they are sent.
 - Only hosts that are in the build's Content Security Policy can be used. To use another weather host, rebuild with `--weather-host=HOST` and `--geo-host=HOST`.
+- **Barometer (no internet)**: type in what any barometer shows (an aneroid on the wall, a handheld altimeter-barometer, a phone app) and press **Add reading**. Choose the unit (hPa, mmHg or inHg) and whether the barometer is **as read** or **already set to sea level** (many wall barometers are set by their owner). For an unadjusted reading, enter the altitude in metres (or press **From Locator**) and, if you know it, the air temperature; the reading is turned into sea-level pressure, which is what the outlook needs (at 1,000 m an unadjusted barometer reads about 115 hPa low). Readings go to `Logs/pressure.csv` in the vault.
+  - Read it every hour or so. With a reading from 1 to 4 hours earlier, the app shows the change over 3 hours in the Met Office's words (steady below 0.1 hPa, slowly 0.1 to 1.5, rising or falling 1.6 to 3.5, quickly 3.6 to 6.0, very rapidly above 6.0) and an outlook for the next 12 hours. A fall of 3.6 hPa or more in 3 hours adds a warning: strong wind and rain usually follow within hours.
+  - The outlook is the Zambretti method (Negretti & Zambra, 1915) in its usual linear form. It is a rough guide, made for temperate mid-latitudes, and ignores wind direction and season, which the original disc used. In mountains, local effects can outweigh it.
 - **Licence note**: Open-Meteo's free API is for non-commercial use only and requires attribution (CC BY 4.0). Commercial users need an Open-Meteo subscription or their own host.
 
 ### 6.11 APRS
 
-Send and receive APRS messages and position beacons through an APRS-IS internet server. **This app needs the internet.** Nothing connects until you press a button.
+Send and receive APRS messages and position beacons through an APRS-IS internet server, or receive them straight off the air from a radio with no internet at all. Only the APRS-IS features need the internet. Nothing connects until you press a button.
 
 - **Setup:** enter your callsign (for example `M0ABC-7`). The APRS-IS passcode is calculated for you and shown under the box; it is an identity check, not a secret. The server defaults to `wss://ametx.com:8888`. Only servers allowed in the signed build can be used; add one with `--aprs-server=wss://HOST:PORT` when building, or use the net build.
 - **Licence:** tick the box to confirm you are a licensed radio amateur using your own callsign. Sending is blocked until you do.
 - **Send a message:** enter the To callsign and up to 67 characters of plain text (no `{`, `|` or `~`). The app shows the exact packet and asks you to confirm. Messages are numbered so the other station can acknowledge them.
 - **Send a compact position:** enter a locator (for example IO94tg), `lat,lon`, an airport code or a city, or press **From Locator**. Add a comment (up to 43 characters) and choose a symbol. The packet uses the compact (compressed) position format by default. A position beacon shows your location publicly on aprs.fi and similar sites.
-- **Send by radio (speaker):** plays the message or position above as 1200-baud AFSK audio, so a radio can send it without a TNC. Tick the licence box, check the on-air line (it uses the digipeater **Path**, default `WIDE1-1,WIDE2-1`), key the radio's PTT, press **Play message** or **Play position**, and release PTT when it finishes. **Lead-in** is the length of the preamble before the data, which gives the radio time to open its transmitter. **Save .wav** writes the audio to a file instead. Play buttons are enabled once the callsign and the message or location are valid. Turn the volume down enough not to overdrive the radio. No internet is needed. Receiving by microphone is not included.
+- **Send by radio (speaker):** plays the message or position above as 1200-baud AFSK audio, so a radio can send it without a TNC. Tick the licence box, check the on-air line (it uses the digipeater **Path**, default `WIDE1-1,WIDE2-1`), key the radio's PTT, press **Play message** or **Play position**, and release PTT when it finishes. **Lead-in** is the length of the preamble before the data, which gives the radio time to open its transmitter. **Save .wav** writes the audio to a file instead. Play buttons are enabled once the callsign and the message or location are valid. Turn the volume down enough not to overdrive the radio. No internet is needed.
 - **Inbox / Poll:** **Poll now** connects, asks the server for messages addressed to your callsign and listens for the set time (default 20 seconds), then disconnects. APRS-IS does not store messages, so you only receive messages that arrive while you are listening. **Auto-poll** repeats this every 1, 2, 5 or 15 minutes while the window is open. It is **off by default** and always starts off. **Reply** fills the To box; **Ack** sends an acknowledgement; **Save inbox to vault** appends to `Logs/aprs-messages.csv`. When the other station acknowledges your message, it shows as acked in the Sent list.
-- **Decode:** paste packets copied from a radio, a TNC log or the APRS-IS feed. It decodes plain and compressed positions, messages, status, objects and basic weather. **Use position** passes a decoded position to Weather and Locator.
+- **Receive (radio):** listens to APRS on the air, with no internet and no licence needed. Use one of three sources:
+  - **Listen (audio input):** connect the radio's speaker or data output to the computer's audio input (a cable to the line or mic socket, or a USB sound card interface such as a SignaLink or a Digirig), tune to the APRS frequency (144.800 MHz in Europe, Africa and the Middle East, 144.390 MHz in North America), and press the button. Allow the browser to use the input. Set the volume so the **Input level** stays below 0 dBFS. Packets come through with the squelch open or closed; a closed squelch can cut the start of a packet if it opens slowly. The browser's echo cancelling, noise suppression and automatic gain are turned off, because they distort the tones.
+  - **KISS TNC (serial):** a hardware TNC, or a radio with a built-in TNC, in KISS mode on a USB serial port (Chrome or Edge on desktop). Enter its baud rate; the app remembers it.
+  - **Decode a recording:** decodes an audio file already in the vault (WAV, OGG, FLAC, MP3, M4A or WebM), for example a recording made with another program.
+  - Only packets whose AX.25 checksum is correct are listed. Positions (including Mic-E, which most handheld and mobile APRS radios send) show latitude, longitude, speed, course and altitude; **Use position** passes one to Weather and Locator. Messages to your callsign also go to the Inbox. **Save to vault** appends what was heard since the last save to `Logs/aprs-heard.csv`. **Stop** ends listening.
+  - The demodulator decodes about as well as Dire Wolf, the usual software TNC: on Dire Wolf's own 100-packet noise test it decodes 70 of 100 (flat audio, 44.1 kHz) and 65 of 100 (de-emphasised audio), against Dire Wolf's 72 and 69.
+- **Decode:** paste packets copied from a radio, a TNC log or the APRS-IS feed. It decodes plain, compressed and Mic-E positions, messages, status, objects and basic weather. **Use position** passes a decoded position to Weather and Locator.
 - **Server log:** the Send and Inbox tabs share a collapsible log at the bottom that shows exactly what was sent to the server and what came back. If a server gives no reply, the app says the send is unconfirmed. Some APRS-IS WebSocket ports are send-only, so polling there may return nothing.
 - APRS-IS confirms your login, not individual packets. "Sent" means the server accepted the login and received the packet.
 
@@ -322,7 +370,7 @@ An empty chart that you fill in yourself, in the spirit of an old handheld GPS. 
 - **Measure**: click points to see the total distance and the last leg's bearing. **Save as route** keeps it.
 - **Locate me** shows your position from the browser (the browser asks permission; accuracy is shown as a circle). **Record** lays breadcrumbs as a track, one point at least every 10 metres (change in More…), ignoring fixes worse than 150 m. Recording and locating work only while the Map window is open; a background tab may be slowed by the browser. Tracks are saved every couple of minutes and when you stop.
 - **Image…** places your own map image: a scan, a screenshot, a camera photo. Choose the file, then either type the top-left and bottom-right corner positions, press **Fill from the current view**, or click two known points on the picture (A and B), type their positions and press **Fill corners**. In the calibration preview, scroll or pinch to zoom, drag to pan, **Fit** shows the whole picture, and **Set A** / **Set B** choose which point the next click sets, so you can zoom right in for an accurate click. The picture is placed north-up. Hide, re-position or remove images from the **Images** list.
-- **Go to…** centres the map on a position. **More…** has the distance / bearing / projection tool (distance and both bearings between two positions, or a new position from a start, a bearing and a distance), setting your position by hand, units, coordinate format (decimal, degrees-minutes, Maidenhead locator), labels, grid, and breadcrumb spacing.
+- **Go to…** centres the map on a position (any form, including MGRS, UTM and SK-42 grid references). **More…** has the distance / bearing / projection tool (distance and both bearings between two positions, or a new position from a start, a bearing and a distance), setting your position by hand, units, coordinate format (decimal, degrees-minutes, Maidenhead locator, MGRS), labels, grid, and breadcrumb spacing.
 - **Import…** reads GPX (waypoints, routes and tracks), or CSV (with or without a header; latitude and longitude columns, optional name, note and time). CSV positions can be imported as waypoints, one route, or one track; the Locator's `Logs/positions.csv` imports as a track. **Export…** writes GPX or a waypoint CSV, to a download or into the vault. Double-clicking a `.gpx` file in Vault imports it into the Map.
 
 Distances are great-circle on a spherical Earth (about 0.5% accurate). The map is flat and local: use it for an area up to a few hundred kilometres across. Bearings are true, not magnetic.
@@ -358,11 +406,46 @@ If you add a code from someone with the same name as an existing contact but dif
 
 **Direct link.** Two people can also message live, browser to browser, with no message server. Messages on the link are still sealed. It takes two codes, one each way, and only one of you starts. The starter presses **Connect**, then **I’m starting it**, and sends the other person the OFFER code (`SHTFOFFER1:…`). The other person presses **Connect**, then **I was sent a code**, pastes it, confirms, and sends back the ANSWER code (`SHTFANSWER1:…`). The starter pastes that into the box in the window where the offer is still showing, and presses **Connect**. Both sides then show **Direct link, verified**, queued messages go across by themselves, and the button changes from **Seal** to **Send**. Receipts are automatic. If the check fails, the link closes and says so. A code pasted in the wrong place is refused with a message saying which code is needed. Connecting shows each person's network address to the other. **Disconnect** ends it. Sending then goes by the radio if one is connected, otherwise by hand-over codes.
 
-**Radio (LoRa).** With a Heltec WiFi LoRa 32 V3 running the SHTF modem firmware (`tools/heltec-modem`), Messenger can send and receive sealed messages over licence-exempt 868 MHz radio. It needs Chrome or Edge. Press **Radio**, then **Connect radio**, and choose the board's USB port. The standard settings are 869.525 MHz, SF9, 125 kHz, 14 dBm, 10 % duty; both ends must use the same. The board enforces the legal duty-cycle limit: after each message it rests (the standard preset allows 10 %, so about 6 seconds for a 0.6 s message), and a message sent too soon stays in the Outbox with a note saying how long to wait. For bench testing, a box in the Radio dialog switches the rest off until you disconnect; the limit is a legal one, so you are then responsible for keeping to it. Sending goes by the live direct link if there is one, otherwise by the radio, otherwise by hand-over codes. Receipts go back by radio by themselves. Packets that are not for you are counted and thrown away. The board has one usable button, PRG. A short press shows its next screen (status, settings, duty cycle, activity, help); holding it for about 1.5 seconds runs the action shown at the bottom of the screen. On the Home screen that is a test message in the chat, which comes from the board over USB, not over the air. Flashing and troubleshooting are in `docs/RADIO_MODEM.md`. With the 915 MHz modem firmware (North America, 902-928 MHz) Messenger detects the band by itself and offers 500 kHz settings at 915.000 MHz (SF10 standard, SF11 long range, SF8 fast) with no rest between messages; you are responsible for the FCC Part 15 or Canadian RSS-247 rules. Messages are sealed, but never use amateur-radio frequencies for them.
+**Radio (LoRa).** With a Heltec WiFi LoRa 32 V3 running the SHTF modem firmware (`tools/heltec-modem`), Messenger can send and receive sealed messages over licence-exempt 868 MHz radio. It needs Chrome or Edge. Press **Radio**, then **Connect radio**, and choose the board's USB port. The standard settings are 869.525 MHz, SF9, 125 kHz, 14 dBm, 10 % duty; both ends must use the same. The board enforces the legal duty-cycle limit: after each message it rests (the standard preset allows 10 %, so about 6 seconds for a 0.6 s message), and a message sent too soon stays in the Outbox with a note saying how long to wait. For bench testing, a box in the Radio dialog switches the rest off until you disconnect; the limit is a legal one, so you are then responsible for keeping to it. Sending goes by the live direct link if there is one, otherwise by the radio, otherwise by hand-over codes. Receipts go back by radio by themselves. Packets that are not for you are counted and thrown away. The board has one usable button, PRG. A short press shows its next screen (status, settings, duty cycle, activity, help); holding it for about 1.5 seconds runs the action shown at the bottom of the screen. On the Home screen that is a test message in the chat, which comes from the board over USB, not over the air. A board running firmware 0.4.0 or later can also be left on high ground as a relay that repeats everyone's sealed messages (Relay screen, hold PRG); see "Hilltop relay" in `docs/RADIO_MODEM.md`. Flashing and troubleshooting are in `docs/RADIO_MODEM.md`. With the 915 MHz modem firmware (North America, 902-928 MHz) Messenger detects the band by itself and offers 500 kHz settings at 915.000 MHz (SF10 standard, SF11 long range, SF8 fast) with no rest between messages; you are responsible for the FCC Part 15 or Canadian RSS-247 rules. Boards with RNode firmware 1.52 or later (LilyGO T-Deck, T3-S3, T-Beam and others) also work, with nothing to flash: **Connect radio** finds out which firmware the board has. An RNode only talks to other RNodes, and SHTF OS keeps the band, power and rest limits for it itself. RNode boards are used on the 868 MHz settings only. Messages are sealed, but never use amateur-radio frequencies for them.
 
 **Network.** A direct link needs no setup on the same network. Across the internet, set a STUN server in **Network** first (for example `stun:stun.example.org:3478`); without one it will normally fail. The STUN server's operator then sees your public network address when you connect. The default is none. Some networks, such as mobile carriers and corporate firewalls, block direct links even with one, because there is no relay. Use the radio or hand-over codes instead. `tools/stun-server.py` is a small STUN server you can run on a Raspberry Pi or any Linux machine; see `tools/stun-server.md`.
 
 Group messages are not in it yet. Messages cannot be read by anyone without the recipient's keys, but anyone who sees a code can tell roughly how long the message is and who it is addressed to.
+
+### 6.25 Morse
+
+Sends and reads Morse code with nothing but the computer's own speaker, screen and audio input. It works offline and uses no network.
+
+**Send**
+
+- Type the text; the dots and dashes appear below it. Letters, figures and signs follow the international table (ITU-R M.1677-1). Text with Russian letters uses the Russian table, which has its own full stop, comma and exclamation mark. Characters with no Morse code are named and left out.
+- `<SK>`, `<AS>`, `<KA>`, `<VE>`, `<HH>` and `<SOS>` send procedure signals, run together as one letter.
+- **Letters** is the speed of each letter in words per minute. A lower **overall** speed lengthens only the gaps, which is easier for a reader who is learning.
+- **Play** sounds it, **Flash the screen** sends it as light (click or press Esc to stop), and **Save .wav** makes an audio file. **Repeat** sends it again and again, one word gap apart, for a call for help or a beacon.
+- To send by radio, hold the speaker to the microphone and key the PTT, or play the `.wav` into it. Transmitting on amateur bands needs a licence.
+- For light, 5 to 8 words per minute can be read by eye. Fast flashing can trigger seizures in people with photosensitive epilepsy.
+
+**Read**
+
+- **Listen (audio input)** reads Morse from a radio in CW or SSB mode (by cable, or the microphone near its speaker), a buzzer or a whistle. **Read a recording** does the same with an audio file in the vault. Speed is found by itself, from about 5 to 45 words per minute. The strongest tone between 300 and 1200 Hz is read; type its frequency into **Tone** if a louder one is in the way.
+- The last letters may change while more is heard, because the speed is worked out from what comes before and after them.
+- **KEY** is a hand key: click or touch it, or select it and use the space bar. Use it to practise, or to read a lamp by pressing it in time with the light.
+- **Alphabet** chooses international or Russian letters and can be changed afterwards. A signal with no matching letter is shown as dots and dashes in square brackets.
+- **Save to vault** adds the text, with the time, to `Logs/morse.txt`.
+
+How well it reads, on simulated signals: no errors at 5 to 45 words per minute when clean or with noise as strong as the signal in a 2.5 kHz channel at 18 words per minute; one or two characters in a hundred wrong when the noise is three times stronger than that. Uneven hand sending is harder: up to 15 % timing error reads almost without mistakes, 20 % gives about one wrong character in ten. It has not been tried on signals off the air yet.
+
+**Chinese**
+
+Chinese characters are sent as the Chinese telegraph code: each one is a four-figure number, so 中文 goes as `0022 2429`. Type characters to get the groups, or groups to get the characters; each pair is listed below so it can be checked.
+
+- There are two code books: **Mainland** (7,078 simplified characters) and **Taiwan** (9,024 traditional ones). Both ends must use the same one. Most codes agree, but some mean different characters; when they do, the other book's character is shown in grey.
+- **Put in Send** hands the groups to the Send tab. **Take from Read** turns figures that were read into characters. Groups run together are cut into fours; a group that is not in the book, or lost a figure, is shown in square brackets.
+- **Short figures** sends 1, 2, 3, 7, 8, 9 and 0 as A, U, V, B, D, N and T, which is about half as long. Only use it when the other end knows, and tick it to read such a message.
+- Words with Latin letters, such as callsigns, go as they are. Bare figures would be taken for codes, so write them as characters (三 for 3). The special codes for punctuation, dates and letters in the printed books are not included, because the source of the tables does not have them.
+- The characters show only if the computer has a Chinese font. The groups are right either way.
+
+**Table** lists every Morse code.
 
 ## 7. Settings
 
@@ -405,6 +488,7 @@ Settings are saved in the **home vault**: the first vault you unlock, or the one
 |---|---|
 | Boot screen says verification failed | The file was changed or damaged. Download it again and re-check the hash. |
 | "Wrong passphrase" | Check caps lock and keyboard layout. Try a recovery key. |
+| Copying a vault from an old disk fails with a read error | Copy it with GNU `ddrescue`, which fills unreadable sectors with zeros, then open the copy: the repair data rebuilds them (5.5). |
 | Cannot save directly to a file | Your browser does not support file access. Use Chrome or Edge, or use the downloaded copy. Safari and Firefox download a new copy on each save, named with the date and time. In Safari, Settings > General > File download location > "Ask for each download" lets you choose where it goes. |
 | Camera or location does not start | The browser needs permission. Check the lock/camera icon in the address bar. Safari needs https. Another program may be using the camera. |
 | Cannot drag files out | Only some browsers support it. Use **Download**. |
@@ -425,4 +509,4 @@ Tested with an automated test suite against the test build. Not yet tested: live
 
 SHTF OS is © 2026 Scot D Forshaw and released under the **Apache License 2.0**. You may use, modify and redistribute it, keeping the copyright, licence and `NOTICE` file. The names "SHTF OS" and "Toridion" and the publisher signing key are not licensed: only releases signed by the publisher's key are official releases.
 
-Weather data by Open-Meteo.com (CC BY 4.0).
+Weather data by Open-Meteo.com (CC BY 4.0). Chinese telegraph code tables from the Unicode Han Database, © 2001-2026 Unicode, Inc. (Unicode License V3, see `NOTICE`).

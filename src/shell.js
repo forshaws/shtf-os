@@ -6,12 +6,12 @@
   const K = SHTF, { h } = K, F = K.vaultFlows;
   const SETFILE = 'System/settings.json';
   const DEFAULT_PINS = ['files', 'text', 'tools', 'basic', 'weather', 'locator', 'clock', 'auth', 'system', 'calendar'];
-  K.settings = { autoLockMin: 15, lockOnHide: false, wallpaper: 'highlands', autoSave: true, weather: null, aprs: null, pins: DEFAULT_PINS.slice(), fileSort: 'name', fileDir: 1, fileView: 'details' };
+  K.settings = { autoLockMin: 15, lockOnHide: false, wallpaper: 'highlands', autoSave: true, weather: null, aprs: null, pins: DEFAULT_PINS.slice(), fileSort: 'name', fileDir: 1, fileView: 'details', lang: 'en' };
   K.home = null;   // the vault that holds the desktop settings (first vault unlocked, or the one marked as home)
   const CATS = [
     ['Files and documents', ['files', 'text', 'writer', 'archive', 'hex', 'images']],
     ['Organise', ['calendar', 'contacts', 'checklist']],
-    ['Communications', ['mail', 'messenger', 'aprs', 'terminal']],
+    ['Communications', ['mail', 'messenger', 'aprs', 'morse', 'terminal']],
     ['Media', ['camera', 'player']],
     ['Programming', ['basic', 'run', 'tools']],
     ['Field', ['locator', 'map', 'weather', 'clock']],
@@ -35,7 +35,7 @@
     // ---------------------------------------------------------------- settings (kept inside the HOME vault, never in browser storage)
     const SORTS = ['name', 'size', 'mtime', 'type'], VIEWS = ['details', 'folders', 'compact'];
     const settingsObject = v => ({ theme: K.theme.mode, wallpaper: K.settings.wallpaper, autoLockMin: K.settings.autoLockMin, lockOnHide: K.settings.lockOnHide, autoSave: K.settings.autoSave, weather: K.settings.weather, aprs: K.settings.aprs,
-      pins: K.settings.pins, fileSort: K.settings.fileSort, fileDir: K.settings.fileDir, fileView: K.settings.fileView, home: !!v._homeMark });
+      pins: K.settings.pins, fileSort: K.settings.fileSort, fileDir: K.settings.fileDir, fileView: K.settings.fileView, lang: K.settings.lang, home: !!v._homeMark });
     const putSettings = async (v, o) => {
       const json = JSON.stringify(o); if (v._setJson === json) return;
       await v.put(SETFILE, K.utf8(json), 'application/json'); v._setJson = json; v._set = o;
@@ -68,6 +68,7 @@
       S.weather = s.weather && typeof s.weather === 'object' ? s.weather : null; S.aprs = s.aprs && typeof s.aprs === 'object' ? s.aprs : null;
       S.pins = Array.isArray(s.pins) ? s.pins.filter(x => typeof x === 'string').slice(0, 60) : DEFAULT_PINS.slice();
       S.fileSort = SORTS.includes(s.fileSort) ? s.fileSort : 'name'; S.fileDir = s.fileDir === -1 ? -1 : 1; S.fileView = VIEWS.includes(s.fileView) ? s.fileView : 'details';
+      S.lang = typeof s.lang === 'string' && K.lang.has(s.lang) ? s.lang : 'en'; K.lang.set(S.lang);
       paintWall(); renderApps(true); K.emit('settings');
     };
     let seq = 0;
@@ -84,7 +85,8 @@
     const markHome = async v => {
       if (v.state !== 'open' || !v._setReady) return K.ui.toast('Unlock that vault first', 'warn');
       for (const x of K.vaults) if (x !== v && x.state === 'open' && x._setReady && x._homeMark) { x._homeMark = false; try { await putSettings(x, { ...(x._set || {}), home: false }); } catch (e) { /* ignore */ } }
-      v._homeMark = true; K.home = v; await putSettings(v, settingsObject(v));
+      v._homeMark = true; K.home = v; K.sigTrust = v;   // an explicit choice also makes it the vault whose contacts signatures trust
+      await putSettings(v, settingsObject(v));
       K.ui.toast('Desktop settings now live in “' + K.mount.label(v) + '” (remember to Save it)', 'ok'); rebuildPop();
     };
     K.on('settings', () => rebuildPop());
@@ -277,10 +279,12 @@
       const seg = h('div', { class: 'seg' }, [['auto', 'Auto', 'auto'], ['light', 'Light', 'sun'], ['dark', 'Dark', 'moon']].map(([m, l, ic]) =>
         h('button', { class: K.theme.mode === m ? 'on' : '', onclick: () => setTheme(m) }, K.icon(ic, 14), l)));
       const grid = h('div', { class: 'wpgrid' }, K.wallpaper.scenes.map(s => h('button', { class: 'wpt' + (K.settings.wallpaper === s.id ? ' on' : ''), title: s.name, onclick: () => setWall(s.id) }, K.wallpaper.render(s.id, eff), h('span', null, s.name))));
+      const lang = h('select', { class: 'inp', style: { width: 'auto' }, onchange: e => { K.settings.lang = e.target.value; K.lang.set(K.settings.lang); saveSettings(); renderApps(true); rebuildPop(); K.ui.toast('Windows that are open now change language when you open them again.'); } },
+        K.lang.list().map(l => h('option', { value: l.id, selected: l.id === K.settings.lang }, l.name)));
       const lock = h('select', { class: 'inp', style: { width: 'auto' }, onchange: e => { K.settings.autoLockMin = +e.target.value; saveSettings(); } },
         [[0, 'Never'], [5, '5 min'], [15, '15 min'], [60, '60 min']].map(([v, l]) => h('option', { value: v, selected: v === K.settings.autoLockMin }, l)));
       return h('div', null,
-        h('div', { class: 'grp' }, h('h5', null, 'Appearance'), seg),
+        h('div', { class: 'grp' }, h('h5', null, 'Appearance'), seg, h('div', { class: 'row' }, h('span', { class: 'mut' }, 'Language'), h('span', { class: 'sp' }), lang)),
         h('div', { class: 'grp' }, h('h5', null, 'Wallpaper'), grid),
         h('div', { class: 'grp' }, h('h5', null, 'Saving'),
           h('label', { class: 'chk', style: { padding: '4px 10px' } }, h('input', { type: 'checkbox', checked: K.settings.autoSave, onchange: e => { K.settings.autoSave = e.target.checked; saveSettings(); } }), 'Auto-save vaults bound to a file'),
